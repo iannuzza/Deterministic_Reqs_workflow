@@ -1,0 +1,13 @@
+{
+  "block_defs": {
+    "Control Unit": {
+      "function": "Processes commands and reports equipment status.",
+      "inputs": "Control commands",
+      "outputs": "Equipment status"
+    }
+  },
+  "mapping_rules": {
+    "Control Unit": ["control command", "equipment status"],
+    "Unassigned": []
+  }
+}

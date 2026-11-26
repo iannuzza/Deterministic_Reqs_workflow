@@ -3341,6 +3341,7 @@ def _write_stage01_report(path: Path, source_spec: str, records: List[Dict[str, 
     ]
     lines.extend(risks)
 
+    path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
 
 

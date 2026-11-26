@@ -22,7 +22,12 @@ not been certified.
    must match this setting.
 5. Put the new project's source documents in the ignored `specs/` directory
    and set `source_spec_path` in `config/project_context.json` to the primary
-   document (for example, `specs/primary.html`). Run
+   document (for example, `specs/primary.html`).
+6. Copy `config/stage2_mirco_arc_profile.example.json` to
+   `config/stage2_mirco_arc_profile.json`. Replace the example block definitions
+   and mapping terms with the project's initial taxonomy. Stage 1 updates this
+   local seed; it is not an approved architecture or a snapshot.
+7. Run
    `python scripts/extract_requirements_ocr.py` to prepare the extraction
    index. Run `python scripts/workflow_cli.py --help` to see available stages
    and validators, or open the local GUI with `python scripts/workflow_gui.py`.
