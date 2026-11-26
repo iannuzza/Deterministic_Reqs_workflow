@@ -1,0 +1,5 @@
+{
+  "project_name": "ExampleProject",
+  "sysml_model_path": "artifacts/stage2_mirco_arc/sysml/ExampleProjectSystem.sysml",
+  "rag_db_path": "artifacts/rag/rag_index.sqlite"
+}

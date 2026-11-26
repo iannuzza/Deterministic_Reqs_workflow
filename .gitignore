@@ -1,0 +1,12 @@
+/config/*.local.json
+/config/project_context.json
+/config/domain_vocabulary.json
+/artifacts/
+/data/
+/local_memory/
+/logs/
+/specs/
+/.venv/
+/.env
+/.env.*
+__pycache__/

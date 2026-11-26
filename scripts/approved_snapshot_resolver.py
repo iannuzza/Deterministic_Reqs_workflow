@@ -1,0 +1,197 @@
+"""Mandatory approved snapshot boundary for authoritative consumers."""
+
+from __future__ import annotations
+
+from pathlib import Path
+import hashlib
+import json
+from typing import Any
+
+from approved_profile_resolver import resolve_approved_profiles, resolve_snapshot_profile
+from requirement_corpus import RequirementInput, load_sqlite_snapshot_input
+from snapshot_manager import resolve_approved_snapshot
+from project_configuration import project_id
+
+
+class ApprovedResolverError(RuntimeError):
+    pass
+
+
+def _project_id(repo_root: Path) -> str:
+    return project_id(repo_root)
+
+
+def _complete_input(requirement_input: RequirementInput) -> tuple[bool, str]:
+    rows = list(requirement_input.rows)
+    ids = [str(row.get("canonical_id") or row.get("source_req_id") or row.get("id") or "").strip() for row in rows]
+    if not rows:
+        return False, "resolved requirement set is empty"
+    if any(not value for value in ids):
+        return False, "resolved requirement set contains an empty requirement ID"
+    if len(set(ids)) != len(ids):
+        return False, "resolved requirement set contains duplicate requirement IDs"
+    if not requirement_input.mapping:
+        return False, "approved mapping set is empty"
+    missing = sorted(set(ids) - set(requirement_input.mapping))
+    if missing:
+        return False, f"requirements missing approved mappings: {', '.join(missing[:5])}"
+    return True, "complete approved canonical requirements and mappings"
+
+
+def resolve_complete_authoritative_input(
+    repo_root: Path,
+    stage: str,
+    *,
+    project_id: str,
+    snapshot_id: str | None = None,
+) -> tuple[RequirementInput, dict[str, Any]]:
+    """Resolve one complete approved snapshot, recording deterministic selection.
+
+    An explicit ``snapshot_id`` is never replaced. Without one, this function
+    validates only the newest approved candidate by ``approved_at``, then
+    descending snapshot ID. It never falls back to historical snapshots.
+    """
+    from canonical_store import connect
+
+    attempted: list[dict[str, str]] = []
+    if snapshot_id:
+        try:
+            requirement_input = resolve_authoritative_input(
+                repo_root, stage, project_id=project_id, snapshot_id=snapshot_id,
+            )
+        except Exception as exc:
+            raise ApprovedResolverError(f"Requested snapshot {snapshot_id} rejected: {exc}") from exc
+        complete, reason = _complete_input(requirement_input)
+        if not complete:
+            raise ApprovedResolverError(f"Requested snapshot {snapshot_id} rejected: {reason}")
+        return requirement_input, {
+            "selection_mode": "explicit",
+            "selected_snapshot_id": requirement_input.snapshot_id,
+            "attempted_snapshots": [{"snapshot_id": snapshot_id, "accepted": True, "reason": reason}],
+            "completeness_criteria": "approved status; project match; non-empty canonical and mapping sets; one approved mapping per requirement; resolver hash validation",
+        }
+
+    connection = connect(repo_root)
+    try:
+        candidates = connection.execute(
+            "SELECT snapshot_id, approved_at FROM snapshots WHERE project_id = ? AND status = 'approved' ORDER BY approved_at DESC, snapshot_id DESC LIMIT 1",
+            (project_id,),
+        ).fetchall()
+    finally:
+        connection.close()
+    valid: list[tuple[str, str, RequirementInput]] = []
+    candidates = sorted(candidates, key=lambda row: (str(row["approved_at"] or ""), str(row["snapshot_id"])), reverse=True)[:1]
+    for candidate in candidates:
+        candidate_id = str(candidate["snapshot_id"])
+        try:
+            candidate_input = resolve_authoritative_input(repo_root, stage, project_id=project_id, snapshot_id=candidate_id)
+            complete, reason = _complete_input(candidate_input)
+        except Exception as exc:
+            complete, reason, candidate_input = False, str(exc), None
+        attempted.append({"snapshot_id": candidate_id, "accepted": complete, "reason": reason})
+        if complete and candidate_input is not None:
+            valid.append((str(candidate["approved_at"] or ""), candidate_id, candidate_input))
+    if not valid:
+        reasons = "; ".join(f"{item['snapshot_id']}: {item['reason']}" for item in attempted)
+        raise ApprovedResolverError(f"No complete approved snapshot is available. Checked: {reasons or 'none'}")
+    approved_at, selected_id, selected_input = sorted(valid, key=lambda item: (item[0], item[1]), reverse=True)[0]
+    return selected_input, {
+        "selection_mode": "deterministic_complete_candidate",
+        "selected_snapshot_id": selected_id,
+        "selected_approved_at": approved_at,
+        "attempted_snapshots": attempted,
+        "completeness_criteria": "approved status; project match; non-empty canonical and mapping sets; one approved mapping per requirement; resolver hash validation",
+    }
+
+
+def resolve_authoritative_input(
+    repo_root: Path,
+    stage: str,
+    *,
+    project_id: str,
+    snapshot_id: str | None = None,
+    use_latest_approved: bool = False,
+    required_profiles: tuple[str, ...] = ("vocabulary", "taxonomy", "architecture"),
+) -> RequirementInput:
+    try:
+        snapshot = resolve_approved_snapshot(repo_root, snapshot_id=snapshot_id, use_latest_approved=use_latest_approved)
+        resolve_approved_profiles(repo_root, project_id=project_id, profile_kinds=required_profiles)
+        if snapshot["project_id"] != project_id:
+            raise ApprovedResolverError("Snapshot project does not match requested project.")
+        return load_sqlite_snapshot_input(repo_root, stage, snapshot_id=snapshot["snapshot_id"])
+    except Exception as exc:
+        if isinstance(exc, ApprovedResolverError):
+            raise
+        raise ApprovedResolverError(str(exc)) from exc
+
+
+def validate_governed_source_review(record: dict) -> list[str]:
+    """Validate required review decisions without rechecking source provenance."""
+    identity = str(record.get("record_id") or "")
+    decision = record.get("review_decision", "pending")
+    findings = []
+    if decision not in {"pending", "approved", "rejected"}:
+        findings.append("governed_source_context_invalid_review_decision:" + identity)
+    if decision == "pending" and record.get("required_for_review") is True:
+        findings.append("governed_source_context_required_review_pending:" + identity)
+    return findings
+
+
+def validate_governed_source_context(profile: dict) -> list[str]:
+    """Validate snapshot-local identity, text integrity, and required decisions."""
+    context = profile.get("governed_source_context")
+    if context is None:
+        return []
+    if not isinstance(context, dict) or context.get("version") != 1 or not isinstance(context.get("records"), list):
+        return ["governed_source_context_invalid_schema"]
+    findings = []
+    identities = set()
+    for record in context["records"]:
+        if not isinstance(record, dict):
+            findings.append("governed_source_context_invalid_record")
+            continue
+        identity = str(record.get("record_id") or "")
+        text = str(record.get("statement") or "")
+        if not identity or identity in identities:
+            findings.append("governed_source_context_duplicate_or_missing_identity")
+        identities.add(identity)
+        if not text or hashlib.sha256(text.encode("utf-8")).hexdigest() != record.get("content_sha256"):
+            findings.append("governed_source_context_text_hash_mismatch:" + identity)
+        if record.get("evidence_kind") != "descriptive":
+            findings.append("governed_source_context_unsupported_content_kind:" + identity)
+        findings.extend(validate_governed_source_review(record))
+    return findings
+
+
+def resolve_governed_descriptive_context(
+    repo_root: Path, *, snapshot_id: str, project_id: str,
+) -> tuple[dict, ...]:
+    snapshot = resolve_approved_snapshot(repo_root, snapshot_id=snapshot_id)
+    if snapshot["project_id"] != project_id:
+        raise ApprovedResolverError("Governed source context project mismatch")
+    profile = resolve_snapshot_profile(repo_root, snapshot)
+    findings = validate_governed_source_context(profile)
+    if findings:
+        raise ApprovedResolverError("; ".join(findings))
+    return tuple({**record, "snapshot_id": snapshot_id, "admission_state": "admitted"}
+                 for record in profile.get("governed_source_context", {}).get("records", ())
+                 if record.get("review_decision") == "approved")
+
+
+def resolve_complete_snapshot_id(
+    repo_root: Path,
+    *,
+    project_id: str,
+    snapshot_id: str | None = None,
+) -> str:
+    """Return one validated snapshot ID for a multi-step downstream flow."""
+    _, selection = resolve_complete_authoritative_input(
+        repo_root,
+        "srs",
+        project_id=project_id,
+        snapshot_id=snapshot_id,
+    )
+    selected_id = str(selection.get("selected_snapshot_id") or "")
+    if not selected_id:
+        raise ApprovedResolverError("Approved snapshot selection returned no snapshot ID")
+    return selected_id

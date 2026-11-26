@@ -1,0 +1,86 @@
+# Requirements workflow source export
+
+The export does not include operational source documents, approved snapshots or published artifacts. Supply them locally through the workflow's normal configuration and approval process.
+
+This is a source checkpoint, not an approved release. The example configuration
+contains no authority, and a full S0-to-Final-SysML run from a clean clone has
+not been certified.
+
+## Start a project
+
+1. Create and activate a Python 3.11 virtual environment, then install
+   `requirements.txt`. On Windows, create it with `py -3.11 -m venv .venv`.
+2. Copy `config/project_context.example.json` to
+   `config/project_context.json` and set a unique `project_name`.
+3. Copy `config/domain_vocabulary.example.json` to
+   `config/domain_vocabulary.json` and add only vocabulary approved for the
+   local project.
+4. Set `sysml_model_path` to the intended system-model filename directly under
+   `artifacts/stage2_mirco_arc/sysml/`. Its filename stem determines the
+   generated root SysML definition and the structural owner used for source
+   `I/O List` tables. If an architecture-model manifest exists, its model path
+   must match this setting.
+5. Put the new project's source documents in the ignored `specs/` directory
+   and set `source_spec_path` in `config/project_context.json` to the primary
+   document (for example, `specs/primary.html`). Run
+   `python scripts/extract_requirements_ocr.py` to prepare the extraction
+   index. Run `python scripts/workflow_cli.py --help` to see available stages
+   and validators, or open the local GUI with `python scripts/workflow_gui.py`.
+   Keep source documents, generated indexes, approved snapshots and runtime
+   configuration out of version control.
+
+The example uses a synthetic project identity and contains no source data or
+authority. Approval and snapshot selection still use the normal workflow gates.
+
+## Architecture Mapping Review text
+
+The review sync checks exact requirement text and generated previews against
+the CSV, visible worksheet and hidden baseline. Edit the decision fields, not
+the generated text. If a project has an explicitly approved snapshot with
+complete text, set its ID in the local `architecture_mapping_text_snapshot_id`
+setting. Stage 2 uses it only for a verified strict prefix with unambiguous
+source linkage, and a changed statement requires a fresh review decision.
+
+## Optional Stage 1 tagged-source recovery
+
+For a project with an explicitly reviewed recovery, create `config/stage1_tagged_recoveries.local.json`. Do not version the file. The keys must match the configured table requirement ID pattern; values are the reviewed wording from the active source:
+
+```json
+{
+  "approved_statements": {
+    "DEMOREQ100": "The example control shall retain its selected mode."
+  }
+}
+```
+
+Without this file no recovery exceptions apply. Recovered entries require a matching tag in the current OCR index. A normally extracted entry takes precedence over a recovery. Recovery is not a substitute for workflow approval or S2B freeze.
+
+## IPOS validation in Final SysML
+
+The IPOS document contract report builds one claim plan per call from the
+current functional input. It shares that plan across source projections,
+without caching it across reports. Semantic checks still read back the final
+prose, and publication and materialization checks still inspect the Markdown,
+DOCX and applicable audit artifacts.
+
+Final SysML writes `[FINAL_SYSML_TIMING]` milestones to the execution stream
+used by the GUI log. Each timed operation has a timestamped START and an END
+with elapsed seconds. Nested timings appear inside their parent operations;
+do not sum overlapping durations. Timing `OK` indicates completion of the
+operation, not implementation readiness; use the existing validator and
+checklist verdicts for that.
+
+During a global validation with an existing governed readiness report, the
+declaration check can use the global coherence result computed in that same
+call. It re-resolves the selected snapshot and compares input fingerprints
+before and after the core pass, including the Stage 1 OCR index and text
+extracts. It still derives a fresh assessment and checks the stored reports
+and model declarations. Scoped IPOS checks and the standalone report writer
+continue to run an independent global coherence check when required. An
+existing readiness report with an older binding must be refreshed through
+the normal workflow, not reused as authority.
+
+Each SysML descriptive projection uses the same freshly built IPOS claim
+plan and overview for preflight, emitted content and residuals. The
+standalone readiness writer still independently reassesses current inputs
+before accepting an assessment; no projection is retained across calls.

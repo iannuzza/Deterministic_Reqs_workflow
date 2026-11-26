@@ -1,0 +1,28 @@
+{
+  "stopwords": [
+    "a",
+    "an",
+    "and",
+    "are",
+    "as",
+    "at",
+    "be",
+    "by",
+    "for",
+    "from",
+    "in",
+    "into",
+    "is",
+    "it",
+    "of",
+    "on",
+    "or",
+    "shall",
+    "should",
+    "that",
+    "the",
+    "this",
+    "to",
+    "with"
+  ]
+}
