@@ -1,5 +1,9 @@
 ﻿# Chat Handoff - Deterministic_Reqs_workflow
 
+## Optimization achievement - 2026-12-01
+
+The [official Standard rerun checkpoint](checkpoints/2026-12-01-standard-final-sysml/optimization-achievement.md) is marked by local tag `standard-final-sysml-optimization-achievement-2026-12-01`. On `snap-6a47e77dca389db93ffa61a5`, GUI Final SysML took 327.796 s (5 min 27.8 s), versus 381.969 s on the previous timed run (54.173 s saved, 14.2%; observed, not a controlled cache comparison). Generation and structural review passed. The original 204 ordered findings matched exactly, with no added audit errors; final coherence remained exit 1 / `BLOCK_DOWNSTREAM`, readiness `NOT_READY`, publication `BLOCKED`. The linked checkpoint records phase timings, cache counts, benchmark limits, and the private source/test archive digest.
+
 ## CURRENT HANDOFF - 2026-10-29 - Official SRS/DRS Preserved; SysML GUI Readability Checkpoint
 
 ### Latest continuation state - 2026-10-29 - Readability checkpoint publication authorized
