@@ -19,6 +19,7 @@ from project_configuration import (
     resolve_sysml_model_address,
     sysml_system_definition,
 )
+from source_io_coverage import _applicable
 from validate_downstream_coherence import _check_ipos_source_port_coverage
 
 
@@ -98,6 +99,18 @@ class SysMLProjectConfigurationTests(unittest.TestCase):
             ("Digital Subsystem", "approved"),
         )
 
+    def test_io_table_ownership_requires_a_unique_project_inventory_name(self):
+        title = "Sample-Driver I/O List"
+        self.assertEqual(_owner_for_title(title, {"Sample Driver"}, "ValveSystem"), ("Sample Driver", "approved"))
+        for inventory in ({"Driver"}, {"Sample Driver", "Sample_Driver"}):
+            self.assertEqual(_owner_for_title(title, inventory, "ValveSystem"), ("", "unresolved"))
+
+    def test_structural_coverage_uses_project_block_category(self):
+        table = {"Table title": "Sample Driver I/O List", "Owner": "Sample Driver", "Ownership status": "approved"}
+        categories = {"sample driver": "analog_or_mixed"}
+        self.assertTrue(_applicable(table, "ars", categories))
+        self.assertFalse(_applicable(table, "drs", categories))
+
     def test_sysml_generators_emit_the_configured_system_definition(self):
         scope = SimpleNamespace(
             require_valid=lambda: None,
@@ -109,14 +122,14 @@ class SysMLProjectConfigurationTests(unittest.TestCase):
 
         model = build_model([], {}, [], scope=scope)
         self.assertIn("part def ValveSystem {", model)
-        self.assertNotIn("part def STBIOSystem {", model)
+        self.assertNotIn("part def SystemArchitecture {", model)
 
         with tempfile.TemporaryDirectory() as temporary:
             output = Path(temporary) / "requirements.sysml"
             _write_model(output, [], [], [], system_name="ValveSystem")
             generated = output.read_text(encoding="utf-8")
             self.assertIn("part def ValveSystem {", generated)
-            self.assertNotIn("STBIO", generated)
+            self.assertNotIn("part def SystemArchitecture {", generated)
 
     def test_central_port_coverage_excludes_configured_structural_owner(self):
         with tempfile.TemporaryDirectory() as temporary:

@@ -328,15 +328,16 @@ def assemble_low_power_descriptive(
             continue
         row["query_seed"] = selected_seed
         row["topic"] = selected_topic
-        if len(grouped[selected_topic]) >= max_items_per_topic:
+        selected = grouped.setdefault(selected_topic, [])
+        if len(selected) >= max_items_per_topic:
             row["reason"] = "topic output limit"
             audit.append(row)
             continue
         seen.add(key)
-        grouped[selected_topic].append(statement)
+        selected.append(statement)
         row["decision"] = "selected"
         row["reason"] = "eligible descriptive evidence"
-        row["output_order"] = str(len(grouped[selected_topic]))
+        row["output_order"] = str(len(selected))
         audit.append(row)
 
     return {name: values for name, values in grouped.items() if values}, audit

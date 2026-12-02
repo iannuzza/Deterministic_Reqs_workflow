@@ -1974,15 +1974,23 @@ class DescriptiveSummaryTests(unittest.TestCase):
                 document_author_name()
 
     def test_document_author_validator_rejects_mismatched_title(self):
-        markdown_path = Path(__file__).resolve().parents[1] / "artifacts/stage5_drs/digital_requirements_specification.md"
-        self.assertEqual(validate_document_author_fields(markdown_path), [])
-        original_read_text = Path.read_text
+        from docx import Document
 
-        def changed_author(path, *args, **kwargs):
-            content = original_read_text(path, *args, **kwargs)
-            return content.replace("Author: " + document_author_name(), "Author: Different User") if path == markdown_path else content
-
-        with patch.object(Path, "read_text", changed_author):
+        with tempfile.TemporaryDirectory() as directory:
+            markdown_path = Path(directory) / "document.md"
+            markdown = (
+                "Author: Test Author\n\n"
+                "#### Table 1. Version history\n\n"
+                "| Version | Date | Description | Author |\n"
+                "| --- | --- | --- | --- |\n"
+                "| 1.0 | 2025-01-01 | Initial version | Test Author |\n"
+            )
+            markdown_path.write_text(markdown, encoding="utf-8")
+            docx = Document()
+            docx.core_properties.author = "Test Author"
+            docx.save(markdown_path.with_suffix(".docx"))
+            self.assertEqual(validate_document_author_fields(markdown_path), [])
+            markdown_path.write_text(markdown.replace("Author: Test Author", "Author: Different User"), encoding="utf-8")
             self.assertIn(f"document_docx_author_mismatch:{markdown_path}", validate_document_author_fields(markdown_path))
 
     def test_drs_domain_projection_and_block_relationships_use_structured_evidence(self):
@@ -1996,9 +2004,9 @@ class DescriptiveSummaryTests(unittest.TestCase):
         self.assertEqual(_drs_power_domain_rows(records), [("PD_TEST", "Retention", "firmware", "Preserves state")])
         self.assertEqual(_drs_domain_function_sentence("PD_TEST", "Preserves state"), "PD_TEST has the documented function: Preserves state.")
         self.assertEqual(_drs_domain_function_sentence("PD_SUPPLY", "power supply to memory"), "PD_SUPPLY supplies power to memory.")
-        interactions = [("Block A", "Regmap", "configuration writes"), ("ISPU", "Block A", "sample ready")]
+        interactions = [("Block A", "Regmap", "configuration writes"), ("Sample Engine", "Block A", "sample ready")]
         self.assertEqual(_drs_block_relationships("Block A", interactions),
-                         "to Regmap (configuration writes); from ISPU (sample ready)")
+                         "to Regmap (configuration writes); from Sample Engine (sample ready)")
         self.assertIn("need clarification", _drs_block_relationships("Other block", interactions))
 
     def test_drs_central_validator_rejects_missing_power_table(self):
@@ -3379,18 +3387,24 @@ class DescriptiveSummaryTests(unittest.TestCase):
         self.assertEqual(records[0]["source"], "Section 10.2")
 
     def test_power_domain_evidence_preserves_names_attributes_and_provenance(self):
-        records = power_domain_records_from_ocr(Path(__file__).resolve().parents[1])
+        with tempfile.TemporaryDirectory() as directory:
+            ocr_root = Path(directory)
+            (ocr_root / "page.txt").write_text(
+                "2.1 Power domain architecture\n"
+                "PD_SAMPLE_IO Sample driver, ca_helper, ta_helper, u_helper 3.3 Switchable SW\n"
+                "PD_SAMPLE_CORE Control core 1.2 Always-on HW Never powered down\n"
+                "2.2 Power domain descriptions\n"
+                "2.2.1 PD_SAMPLE_IO Drives the output.\n"
+                "2.2.2 PD_SAMPLE_CORE Retains the control state.\n",
+                encoding="utf-8",
+            )
+            records = power_domain_records_from_ocr(Path(__file__).resolve().parents[1], ocr_root=ocr_root)
         combined = "\n".join(row["statement"] for row in records)
-        self.assertIn("PD_TOP1V2", combined)
-        self.assertIn("PD_STREDL", combined)
-        self.assertIn("PD_TOP3V3", combined)
-        self.assertIn("OTP memory block", combined)
-        self.assertNotIn("PUMP_85AL05_2: Included block(s)", combined)
-        self.assertNotIn("ca_fifo_bist_c", combined)
-        self.assertNotIn("ca_qk_bist_c", combined)
-        self.assertNotIn("ca_qk_rom_bist", combined)
-        self.assertNotIn("ta_afe_bist_ctrl", combined)
-        self.assertNotIn("u_ca_fifo_bist_c", combined)
+        self.assertEqual(len(records), 2)
+        self.assertIn("PD_SAMPLE_IO: Included block(s): Sample driver.", combined)
+        self.assertIn("PD_SAMPLE_CORE: Included block(s): Control core.", combined)
+        for marker in ("ca_helper", "ta_helper", "u_helper"):
+            self.assertNotIn(marker, combined)
         self.assertIn("Switchable", combined)
         self.assertIn("Never powered down", combined)
         self.assertTrue(all("Stage 1 OCR power-domain" in row["source"] for row in records))
@@ -3399,7 +3413,7 @@ class DescriptiveSummaryTests(unittest.TestCase):
         grouped, audit = assemble_low_power_descriptive(
             [
                 {"statement": "Version History: added Power Domain.", "source": "Section 0.1 Version History", "scope": "architecture", "domain": "system"},
-                {"statement": "ca_stredl_bist_c_sif_reg_e enables a local test path.", "source": "Section 18", "scope": "architecture", "domain": "system"},
+                {"statement": "ca_sample_test_enable enables a local test path.", "source": "Section 18", "scope": "architecture", "domain": "system"},
             ],
             repo_root=Path(__file__).resolve().parents[1],
             profile="srs",
@@ -3412,7 +3426,7 @@ class DescriptiveSummaryTests(unittest.TestCase):
         lines = []
         _render_srs_low_power_section(
             lines,
-            [{"statement": "PD_STREDL: Domain type: Switchable. Control mode: SW.", "source": "approved", "scope": "architecture", "domain": "power", "evidence_kind": "power_domain"}],
+            [{"statement": "PD_SAMPLE_IO: Domain type: Switchable. Control mode: SW.", "source": "approved", "scope": "architecture", "domain": "power", "evidence_kind": "power_domain"}],
             repo_root=Path(__file__).resolve().parents[1],
         )
         rendered = "\n".join(lines)

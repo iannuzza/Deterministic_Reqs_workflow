@@ -40,7 +40,7 @@ def _docx_text(path: Path) -> str:
         return ""
 
 
-def _applicable(table: Dict[str, str], stage: str) -> bool:
+def _applicable(table: Dict[str, str], stage: str, owner_categories: Dict[str, str]) -> bool:
     owner = _norm(table.get("Owner", ""))
     title = _norm(table.get("Table title", ""))
     if stage == "sysml":
@@ -48,13 +48,14 @@ def _applicable(table: Dict[str, str], stage: str) -> bool:
     if stage == "srs":
         # Block-owned source I/O is rendered by DRS/ARS and block IPOS specs.
         return table.get("Ownership status") == "requirement_bound"
+    category = owner_categories.get(owner)
+    if category in {"analog_or_mixed", "digital_or_system"}:
+        return stage == ("ars" if category == "analog_or_mixed" else "drs")
+    analog_title = bool(re.search(r"\b(?:analog|mixed.signal)\b", title))
     if stage == "drs":
-        return owner in {
-            "adsp", "smart fifo", "i2c_spi_ahb", "ispu", "main controller",
-            "otp", "pad mux", "pmu", "sensor-hub", "digital subsystem",
-        } or "digital" in title or "i/o list" in title and owner not in {"", "sensor-hub"}
+        return "digital" in title or ("i/o list" in title and bool(owner) and not analog_title)
     if stage == "ars":
-        return owner in {"pmu", "sensor-hub"} or any(term in title for term in ("analog", "power", "sensor"))
+        return analog_title
     return False
 
 
@@ -108,6 +109,7 @@ def check_source_coverage(
     source_rows: Sequence[Dict[str, str]] | None = None,
     stage_active: bool = True,
     report_name: str = "source_structural_coverage_report.md",
+    owner_categories: Dict[str, str] | None = None,
 ) -> Tuple[List[str], Path]:
     """Return blocking findings and write one deterministic coverage report."""
     artifact_dir = repo_root / "artifacts/stage2_mirco_arc"
@@ -120,11 +122,14 @@ def check_source_coverage(
     combined = f"{markdown}\n{docx_text}"
     findings: List[str] = []
     report_rows: List[Tuple[str, str, str, str]] = []
+    categories = {_norm(owner): category for owner, category in (owner_categories or {}).items()}
 
     for table in tables:
         title = table.get("Table title", "")
         kind = "requirement_bound" if table.get("Ownership status") == "requirement_bound" else "context"
-        applicable = stage_active and (_applicable(table, stage) if kind == "context" else stage in {"srs", "drs", "ars"})
+        applicable = stage_active and (
+            _applicable(table, stage, categories) if kind == "context" else stage in {"srs", "drs", "ars"}
+        )
         if not applicable:
             status = STATUS_NOT_APPLICABLE
         elif stage == "sysml":

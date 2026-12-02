@@ -843,7 +843,7 @@ def main() -> int:
         },
     }, indent=2) + "\n", encoding="utf-8")
     from audit_log import record_event
-    record_event(repo_root, event_type="sysml_generated", entity_type="sysml", entity_id=output.as_posix(), actor="system", message="SysML generated from approved snapshot", project_id=project_id, payload={"snapshot_id": snapshot.snapshot_id})
+    record_event(repo_root, event_type="sysml_generated", entity_type="sysml", entity_id=output.as_posix(), actor="system", message="SysML generated from approved snapshot", project_id=selected_project_id, payload={"snapshot_id": snapshot.snapshot_id})
     print(f"Generated {output.as_posix()}")
     print(f"Requirements: {len(requirements)}; blocks: {len(ordered_blocks)}; ports: {sum(len(rows) for rows in ports_by_block.values())}; connections: {len(interaction_rows)}")
     return 0

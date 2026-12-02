@@ -602,6 +602,7 @@ def main() -> int:
         source_rows=list(source_catalog.values()),
         stage_active=bool(trace_rows),
         report_name="stage_ars_source_structural_coverage_report.md",
+        owner_categories=block_category,
     )
     if io_findings:
         status = "fail"

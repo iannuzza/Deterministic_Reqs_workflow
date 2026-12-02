@@ -1844,13 +1844,22 @@ def drs_xbar_matrix_findings(events: list[dict], expected: list[list[str]]) -> l
 
 def validate_drs_document_contract(
     repo_root: Path, *, check_metadata: bool = True, snapshot_id: str | None = None,
+    initialize_baseline: bool = False,
 ) -> list[str]:
     """Shared final-artifact gate, called by DRS crosscheck and central coherence."""
     root = repo_root / "artifacts/stage5_drs"
     try:
         contract = load_drs_contract(repo_root / DRS_TEMPLATE)
         baseline_path = root / "drs_preservation_baseline.json"
-        baseline = json.loads(baseline_path.read_text(encoding="utf-8"))
+        snapshot_bound = contract.get("table_preservation_policy") == "snapshot_bound_source_tables_v2"
+        if (initialize_baseline and snapshot_bound and snapshot_id and not check_metadata
+                and not (root / "drs_document_contract.json").exists()):
+            try:
+                baseline = json.loads(baseline_path.read_text(encoding="utf-8"))
+            except FileNotFoundError:
+                baseline = None
+        else:
+            baseline = json.loads(baseline_path.read_text(encoding="utf-8"))
         findings = validate_clean_document_presentation(root / "digital_requirements_specification.md")
         verified_context = {}
         expected_xbar = []
@@ -1872,7 +1881,6 @@ def validate_drs_document_contract(
                 document="DRS", snapshot_id=snapshot_id)
             findings.extend(shared_findings)
         inventories = {}
-        snapshot_bound = contract.get("table_preservation_policy") == "snapshot_bound_source_tables_v2"
         for kind, suffix in (("markdown", ".md"), ("docx", ".docx")):
             path = root / ("digital_requirements_specification" + suffix)
             events = drs_document_events(path)
@@ -1882,10 +1890,11 @@ def validate_drs_document_contract(
                 findings.append(f"{kind}: missing or duplicate document snapshot")
             elif snapshot_id is not None and snapshots[0] != snapshot_id:
                 findings.append(f"{kind}: document snapshot differs from selected snapshot")
-            preservation = baseline[kind]
+            preservation = baseline[kind] if baseline is not None else []
             if snapshot_bound:
                 from run_drs_gen_spec_agent import drs_source_reference_findings
-                preservation = _drs_preservation_tables(baseline, kind, snapshot_id)
+                if baseline is not None:
+                    preservation = _drs_preservation_tables(baseline, kind, snapshot_id)
                 findings.extend(f"{kind}: {finding}" for finding in drs_source_reference_findings(repo_root, events))
                 inventory = drs_table_inventory(events)
                 inventories[kind] = inventory

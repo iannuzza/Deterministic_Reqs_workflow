@@ -287,7 +287,8 @@ class Stage2SysmlRoleTests(unittest.TestCase):
             contract.requirement_input = SimpleNamespace(rows=[])
             ports[1]["Type / details"] = details
             self.assertEqual(connection_instance_block_keys("chip.u_pMu", ["PMU"]), ("pmu",))
-            self.assertEqual(connection_instance_block_keys("chip.u_fifo", ["Smart FIFO"]), ("smart fifo",))
+            self.assertEqual(connection_instance_block_keys("chip.u_sample_buffer", ["Sample Buffer"]), ("sample buffer",))
+            self.assertEqual(connection_instance_block_keys("chip.u_buffer", ["Sample Buffer"]), ())
             self.assertEqual(connection_instance_block_keys("chip.u_notpmu", ["PMU"]), ())
             self.assertEqual(connection_instance_block_keys("chip.u_pmu.unknown", ["PMU"]), ())
             ports[1]["Type / details"] = details.replace("clockOut", "CLOCKOUT")
@@ -1788,14 +1789,14 @@ class Stage2SysmlRoleTests(unittest.TestCase):
 
             with patch("snapshot_publication.figure_destinations", side_effect=figures), patch(
                 "ipos_documentation.descriptive_blocks",
-                side_effect=lambda _profile, domain: {"BIST Controller": {}, "ISPU": {}} if domain == "digital" else {},
+                side_effect=lambda _profile, domain: {"Diagnostic Controller": {}, "Sample Engine": {}} if domain == "digital" else {},
             ):
                 digital_links = sysml_figure_documentation(payload, digital, "DRS", model_dir=root,
                                                             domain="digital", scope=scope)
                 block_links = sysml_figure_documentation(payload, block_path, "IPOS", model_dir=root,
                                                            domain="digital", block="Control")
                 self.assertEqual(len(digital_links), 2)
-                for owner, line in zip(("BIST Controller", "ISPU"), digital_links):
+                for owner, line in zip(("Diagnostic Controller", "Sample Engine"), digital_links):
                     self.assertIn(f"{owner} (IPOS documentation only): Diagram](<figure_images/", line)
                 self.assertEqual(len(block_links), 1)
                 self.assertIn("](<../figure_images/", block_links[0])

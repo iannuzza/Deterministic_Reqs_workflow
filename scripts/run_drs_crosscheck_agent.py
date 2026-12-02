@@ -733,6 +733,7 @@ def main() -> int:
         repo_root / "artifacts/stage5_drs/digital_requirements_specification.docx",
         source_rows=list(source_catalog_rows.values()),
         report_name="stage_drs_source_structural_coverage_report.md",
+        owner_categories=block_category,
     )
     if io_findings:
         status = "fail"

@@ -27,6 +27,18 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class SRSProcessCorrectionTests(unittest.TestCase):
+    def test_external_data_exchange_keeps_both_directions(self):
+        source = record(
+            "boundary", "The system transmits equipment status to the display. "
+            "The system receives cycle requests from the operator.",
+            evidence_scope="shared", approved_uses_json="[]",
+        )
+        meanings = [item.meaning for item in srs_source_evidence_model(source).propositions]
+        self.assertEqual([(item.predicate, item.objects) for item in meanings], [
+            ("transmit", ("equipment status to the display",)),
+            ("receive", ("cycle requests from the operator",)),
+        ])
+
     def profile(self, name="LYRA7", mode="Survey Mode", count=3, store="Buffer", *, setup=False):
         purpose = (f"{name} is an environmental measurement device. "
                    f"{name} collects and processes different types of measurements: pressure and humidity.")

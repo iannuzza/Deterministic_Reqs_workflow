@@ -2,6 +2,11 @@
 
 The export does not include operational source documents, approved snapshots or published artifacts. Supply them locally through the workflow's normal configuration and approval process.
 
+On the first Stage 5 run, DRS generation checks the new Markdown and DOCX against
+the selected snapshot and document contract, then captures their local table
+preservation baseline. Keep that baseline with the DRS contract metadata for
+later runs; do not copy it from another project.
+
 This is a source checkpoint, not an approved release. The example configuration
 contains no authority, and a full S0-to-Final-SysML run from a clean clone has
 not been certified.
@@ -77,6 +82,14 @@ not been certified.
    do not supply this prose. If the evidence is missing, revise the source
    and repeat the normal intake and review rather than editing the
    snapshot or generated SRS.
+   For a CLI-only run, before Stage 6 derive the source port catalog with
+   `python scripts/extract_source_io_catalog.py`. Use the reviewed inventory
+   names in source I/O table titles; the extractor normalizes spelling
+   separators but does not infer a block from project-specific aliases.
+   Resolve any ownership findings before generating the structural SysML models
+   with `python scripts/generate_architecture_sysml.py --snapshot-id "<snapshot-id>"`.
+   Use the same approved snapshot as for the specifications. The IPOS gates
+   check the corresponding block models; this is separate from Final SysML.
    Keep source documents, generated indexes, approved snapshots and runtime
    configuration out of version control.
 

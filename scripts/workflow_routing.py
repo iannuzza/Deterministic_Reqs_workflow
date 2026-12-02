@@ -352,7 +352,7 @@ DESCRIPTIVE_DIGITAL_TOPIC_SPECS = (
     ("Buses and interconnects", ("bus", "interconnect", "ahb", "i2c", "spi", "serial", "protocol")),
     ("Arbitration and control", ("arbitration", "controller", "control", "interrupt", "state")),
     ("Shared digital resources", ("fifo", "memory", "register", "regmap", "shared")),
-    ("Digital processing blocks", ("processor", "core", "dsp", "sensor hub", "ispu")),
+    ("Digital processing blocks", ("processor", "core", "dsp", "sensor hub")),
 )
 
 # These are coverage-review categories, not new requirement categories. They are
@@ -2349,7 +2349,7 @@ def extract_srs_descriptive_facts(
         direct = re.fullmatch(
             r"The system\s+(?:(can|may)\s+(not\s+)?(support|provide|perform|integrate|acquire|process|store)|"
             r"(does not)\s+(support|provide|perform|integrate|acquire|process|store)|"
-            r"(supports|provides|performs|integrates|acquires|processes|stores))\s+(.+)[.]",
+            r"(supports|provides|performs|integrates|acquires|processes|stores|transmits|receives))\s+(.+)[.]",
             clause, re.IGNORECASE,
         )
         if not any((external, samples, processed and mode, accessible, impedance, direct)):

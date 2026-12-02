@@ -73,6 +73,7 @@ from allocation_ledger import refresh_ledger
 from spec_document_contract import (
     DRS_TEMPLATE, DRS_SOURCE_CONVENTION_ROWS, load_drs_contract, drs_conventions_markdown,
     arrange_drs_contract_lines, validate_drs_document_contract, drs_contract_metadata, drs_xbar_rows,
+    capture_drs_preservation_baseline,
 )
 from validate_downstream_coherence import (
     canonical_human_label,
@@ -2305,7 +2306,9 @@ def validate_drs_descriptive_artifacts(repo_root: Path, *, snapshot_id: str | No
             if policy_text not in " ".join(paragraphs):
                 findings.append("drs_arbitration_boundary_missing:" + path.name)
     shared_narrative = _drs_section_interaction_summary(expected[DRS_INTRO_TOPICS[0][0]])
-    if not shared_section or shared_narrative not in shared_section.group(1) or shared_narrative not in docx_text:
+    if not shared_section or not publication_text_is_accounted(
+        shared_narrative, shared_section.group(1), docx_text, presentation_audit
+    ):
         findings.append("drs_shared_section_summary_missing")
     shared_rows = _drs_shared_facet_rows(blocks, expected[DRS_INTRO_TOPICS[0][0]])
     for facet, evidence in shared_rows:
@@ -4084,7 +4087,15 @@ def main() -> int:
         ):
             if (repo_root / argument).resolve() != (repo_root / expected).resolve():
                 raise ValueError("DRS pilot requires canonical output paths for shared validation")
-        baseline = json.loads((repo_root / "artifacts/stage5_drs/drs_preservation_baseline.json").read_text(encoding="utf-8"))
+        drs_root = repo_root / "artifacts/stage5_drs"
+        baseline_path = drs_root / "drs_preservation_baseline.json"
+        metadata_path = drs_root / "drs_document_contract.json"
+        initialize_baseline = (
+            document_contract.get("table_preservation_policy") == "snapshot_bound_source_tables_v2"
+            and not baseline_path.exists() and not metadata_path.exists()
+        )
+        if not initialize_baseline:
+            json.loads(baseline_path.read_text(encoding="utf-8"))
     except Exception as exc:
         print(f"DRS agent run: FAIL (document contract: {exc})")
         return 1
@@ -4347,14 +4358,18 @@ def main() -> int:
                                   frozen_payload=figure_payload)
         write_descriptive_writing_quality(out_drs_md, "DRS", drs_synthesis_rows(repo_root))
         contract_findings = validate_drs_document_contract(
-            repo_root, check_metadata=False, snapshot_id=requirement_input.snapshot_id)
+            repo_root, check_metadata=False, snapshot_id=requirement_input.snapshot_id,
+            initialize_baseline=initialize_baseline)
         contract_findings.extend(validate_drs_descriptive_artifacts(repo_root, snapshot_id=requirement_input.snapshot_id))
         contract_findings.extend(validate_shared_descriptive_artifacts(
             repo_root, out_drs_md, document="DRS", snapshot_id=requirement_input.snapshot_id))
         if contract_findings:
             raise RuntimeError("DRS contract failed: " + "\n".join(contract_findings))
+        if initialize_baseline:
+            capture_drs_preservation_baseline(out_drs_md, out_drs_docx, baseline_path, requirement_input.snapshot_id)
+            print(f"DRS preservation baseline initialized from snapshot {requirement_input.snapshot_id}")
         metadata = drs_contract_metadata(repo_root, document_contract)
-        out_drs_md.with_name("drs_document_contract.json").write_text(
+        metadata_path.write_text(
             json.dumps(metadata, indent=2, sort_keys=True) + "\n", encoding="utf-8"
         )
         docx_generated = True

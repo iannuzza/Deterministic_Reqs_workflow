@@ -9,6 +9,7 @@ from process_launch import run_background
 import sys
 from pathlib import Path
 from approved_snapshot_resolver import resolve_complete_snapshot_id
+from project_configuration import resolve_sysml_model_address
 
 
 def _run(repo_root: Path, label: str, args: list[str]) -> int:
@@ -37,8 +38,13 @@ def main() -> int:
         project_id = str(json.loads(context_path.read_text(encoding="utf-8")).get("project_name") or project_id)
     snapshot_id = resolve_complete_snapshot_id(repo_root, project_id=project_id, snapshot_id=args.snapshot_id)
 
-    review_path = repo_root / "artifacts/stage2_mirco_arc/stbio_architecture_model_review.md"
-    if not review_path.exists():
+    address = resolve_sysml_model_address(repo_root)
+    review_path = address.manifest_path.with_name(
+        address.manifest_path.stem.removesuffix("_manifest") + "_review.md"
+    )
+    if address.findings:
+        print("Stage 2 SysML review artifact address unresolved (non-blocking): " + "; ".join(address.findings))
+    elif not review_path.exists():
         print("Stage 2 SysML review artifact: not present (non-blocking derived-artifact diagnostic).")
     elif "- Status: approved" not in review_path.read_text(encoding="utf-8"):
         print("Stage 2 SysML review artifact is not approved; continuing because it is derived and non-authoritative.")

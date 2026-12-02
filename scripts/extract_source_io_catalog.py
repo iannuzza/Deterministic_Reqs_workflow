@@ -13,21 +13,6 @@ from typing import Dict, List, Tuple
 from project_configuration import sysml_system_definition
 
 
-TABLE_OWNER_ALIASES = {
-    "adsp": "ADSP",
-    "fifo_ctrl": "Smart FIFO",
-    "fifo controller": "Smart FIFO",
-    "i2c spi ahb": "I2C_SPI_AHB",
-    "i2c_spi_ahb": "I2C_SPI_AHB",
-    "i2c/spi ahb": "I2C_SPI_AHB",
-    "ispu": "ISPU",
-    "main controller": "Main Controller",
-    "otp": "OTP",
-    "pad mux": "PAD MUX",
-    "pmu": "PMU",
-    "sensor hub": "Sensor-Hub",
-}
-
 STRUCTURAL_TABLE_OWNERS = {
     "digital i/o list": "Digital Subsystem",
 }
@@ -94,22 +79,16 @@ def _section_title(line: str) -> str:
     return match.group(1).strip() if match else ""
 
 
+def _owner_key(label: str) -> str:
+    return " ".join(re.sub(r"[-_/]", " ", label.casefold()).split())
+
+
 def _table_title_from_section(section: str) -> str:
     if section.strip().lower() == "top pinout list":
         return "Digital I/O List"
     clean = re.sub(r"\b(?:top\s+description|description|integration|ips?)\b", "", section, flags=re.IGNORECASE)
     clean = re.sub(r"\s+", " ", clean).strip(" .:-")
-    aliases = {
-        "fifo_ctrl": "FIFO Controller",
-        "i2c/spi ahb": "I2C/SPI AHB",
-        "i2c_spi_ahb": "I2C/SPI AHB",
-        "sensorhub": "Sensor Hub",
-    }
-    clean = aliases.get(clean.lower(), clean)
-    known_keys = set(TABLE_OWNER_ALIASES) | {"pad mux", "otp"}
-    if clean.lower() not in known_keys:
-        return ""
-    return f"{clean} I/O List"
+    return f"{clean} I/O List" if clean else ""
 
 
 def _owner_for_title(title: str, inventory: set[str], system_owner: str) -> Tuple[str, str]:
@@ -117,9 +96,9 @@ def _owner_for_title(title: str, inventory: set[str], system_owner: str) -> Tupl
     if structural_owner:
         return structural_owner, "approved"
     key = re.sub(r"\s+", " ", re.sub(r"\b(?:top\s+)?i/o\s+list\b", "", title, flags=re.IGNORECASE)).strip(" -").lower()
-    owner = TABLE_OWNER_ALIASES.get(key, "")
-    if owner:
-        return owner, "approved"
+    matching = [label for label in inventory if _owner_key(label) == _owner_key(key)]
+    if len(matching) == 1:
+        return matching[0], "approved"
     return "", "unresolved"
 
 

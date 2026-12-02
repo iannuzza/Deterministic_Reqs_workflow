@@ -86,30 +86,14 @@ INFERENCE_MARKERS = (
 )
 
 APPROVED_LABEL_CANONICALS = {
-    "adc": "ADC",
-    "adsp": "ADSP",
-    "bist": "BIST Controller",
-    "bist controller": "BIST Controller",
     "digital": "Digital Subsystem",
     "digital subsystem": "Digital Subsystem",
-    "i2c interface": "I2C interface",
-    "i2c/spi ahb": "I2C_SPI_AHB",
-    "i2c spi ahb": "I2C_SPI_AHB",
-    "irq logic": "IRQ logic",
-    "ispu debug": "ISPU debug",
-    "main controller": "Main Controller",
-    "pad mux": "Pad Mux",
-    "pmu": "PMU",
-    "regmap": "Regmap",
-    "sensor hub": "Sensor-Hub",
-    "smart fifo": "Smart FIFO",
-    "fifo": "Smart FIFO",
 }
 
 
 def normalize_human_label(value: object) -> str:
     """Normalize only deterministic human-label spelling differences."""
-    text = str(value or "").casefold().replace("-", " ").replace("_", " ")
+    text = re.sub(r"[-_/]", " ", str(value or "").casefold())
     return " ".join(text.split())
 
 
@@ -1739,16 +1723,9 @@ def _check_ipos_descriptive_policy(
 
     findings: list[str] = []
     profile = snapshot_architecture_context(repo_root, contract)["payload"]
-    _inventory_fields, inventory_rows = _read_csv(repo_root / "artifacts/stage2_mirco_arc/block_inventory.csv")
-    inventory_by_block = {
-        canonical_human_label(row.get("Block")): row
-        for row in inventory_rows
-        if row.get("Block", "").strip()
-    }
     for stage, kind in (("Digital IPOS", "digital"), ("Analog IPOS", "analog")):
         if ipos_kind and kind != ipos_kind:
             continue
-        candidate_rows = approved_snapshot_candidate_rows(contract.requirement_input, contract, domain=kind)
         matrix_path = TRACE_ARTIFACTS[stage]
         _fields, rows = _read_csv(repo_root / matrix_path)
         topic_specs = IPOS_LOCAL_DIGITAL_TOPIC_SPECS if kind == "digital" else IPOS_LOCAL_ANALOG_TOPIC_SPECS
@@ -1789,20 +1766,7 @@ def _check_ipos_descriptive_policy(
                 if _ipos_block_slug(canonical_human_label(row.get("mapped_block") or row.get("owning_block") or ""))
                 == block_dir.name
             ]
-            functional_input = build_ipos_functional_input(
-                block_name,
-                inventory_by_block.get(canonical_human_label(block_name), {}),
-                block_rows,
-                domain=kind,
-                materialized=True,
-                provenance=("approved snapshot", "artifacts/stage2_mirco_arc/block_inventory.csv"),
-                candidate_requirement_rows=candidate_rows,
-                descriptive_source_records=contract.descriptive_context(repo_root, block=block_name, domain=kind),
-                shared_context_records=contract.shared_descriptive_context(
-                    repo_root, document="IPOS", block=block_name, domain=kind),
-            )
-            from ipos_blocker_review import apply_descriptive_omissions
-            functional_input = apply_descriptive_omissions(repo_root, snapshot_id=contract.snapshot_id, functional_input=functional_input)
+            functional_input = contract.ipos_descriptive_input(repo_root, block=block_name, domain=kind)
             findings.extend(
                 _check_prefix(
                     validate_ipos_descriptive_output(

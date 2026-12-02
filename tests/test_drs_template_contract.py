@@ -53,6 +53,22 @@ class DrsTemplateContractTests(unittest.TestCase):
         with self.assertRaises(FileNotFoundError):
             load_drs_contract(self.root / "nonexistent-template.md")
 
+    def test_only_first_generation_can_validate_without_preservation_baseline(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            output = root / "artifacts" / "stage5_drs"
+            output.mkdir(parents=True)
+            validate = contract_module.validate_drs_document_contract
+            with patch.object(contract_module, "load_drs_contract", return_value=self.contract), \
+                 patch.object(contract_module, "validate_clean_document_presentation",
+                              side_effect=ValueError("Reached document validation")):
+                first = validate(root, check_metadata=False, snapshot_id="snap-new", initialize_baseline=True)
+                self.assertEqual(first, ["document_contract: Reached document validation"])
+                self.assertIn("drs_preservation_baseline.json", validate(root, snapshot_id="snap-new")[0])
+                (output / "drs_document_contract.json").write_text("{}", encoding="utf-8")
+                prior = validate(root, check_metadata=False, snapshot_id="snap-new", initialize_baseline=True)
+                self.assertIn("drs_preservation_baseline.json", prior[0])
+
     def fixture_events(self):
         events = []
         for title in self.contract["navigation"]:

@@ -1820,7 +1820,7 @@ def _figure_review_controls(workbook, worksheet, merged, candidates) -> None:
         "mapping_review_decision": "Approves scope, classification and selected reuse destinations. Does not approve the translation.",
         "approved_classification": "Source domain: System, Digital or Analog. This is not an approval flag.",
         "figure_scope_level": "Overall figure scope: system; an existing intermediate domain (subsystem); an existing block; or unresolved. It is not a document destination.",
-        "requirement_scope_level": "Scope of this derived item, independent of the overall figure. Main Controller/ADSP are blocks in the current governed catalogue, not automatically subsystems.",
+        "requirement_scope_level": "Scope of this derived item, independent of the overall figure. Use the reviewed inventory to distinguish blocks from subsystems.",
         "reuse_documents": "Select a complete document combination; a selection replaces the cell. Comma-separated manual entry is also allowed. IPOS requires an existing block.",
         "reuse_role": "Descriptive paragraph role. The existing destination checker decides whether the selected role is supported for each document.",
         "publication_sections_json": 'Reviewed exact paragraph per approved reuse document. For a block-scoped DRS figure, use e.g. {"IPOS":"1.5.1","DRS":["4.7.1","block:Core"]} to repeat it. Include every reuse document; placement does not change ownership.',
