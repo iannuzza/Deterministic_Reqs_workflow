@@ -68,7 +68,7 @@ RETRIEVAL_TESTS = [
     "tests.test_semantic_index",
     "tests.test_fusion",
     "tests.test_benchmark",
-    "tests.test_final_polish",
+    "tests.test_gui_process_activity",
 ]
 
 CLI_EXAMPLES = """Examples:

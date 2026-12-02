@@ -70,7 +70,7 @@ If any required artifact is missing, report it under an explicit "Missing Inputs
 10. Table numbering must start at `Table 1` and remain sequential.
 11. Internal indexes must include project-specific sub-block paragraph entries (for example `9.x` entries such as `SerialSPI` or `SerialI2C`).
 12. Formatting reference baseline:
-	- Use `templates/MPT_IPOS_template.docx` as the primary style reference for table of contents structure, internal indexes, and table formatting conventions.
+	- Use `templates/specification-reference.docx` as the primary style reference for table of contents structure, internal indexes, and table formatting conventions.
 	- Even when generating Markdown first, keep section ordering, navigation tables, and table layout aligned with that reference template.
 13. Page formatting parity (template-aligned):
 	- Mirror the same document-control presentation style used by the template for navigation and control tables.
@@ -98,7 +98,7 @@ Use the following structure.
 
 ### Title page
 
-Place these fields below the `System Requirements Specification` title, following the first-page presentation convention in `templates/MPT_IPOS_template.docx`:
+Place these fields below the `System Requirements Specification` title, following the first-page presentation convention in `templates/specification-reference.docx`:
 - Project subtitle: the configured `<project_name>` value from the common `config/project_context.json` file.
 - Author: the current Windows user's full display name, resolved at generation time.
 - Date and source specification.

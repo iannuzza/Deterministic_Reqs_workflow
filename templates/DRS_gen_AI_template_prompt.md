@@ -100,7 +100,7 @@ supporting inputs explicitly; continue only where the existing snapshot-bound ga
 6. Keep terminology consistent with project artifacts.
 7. Keep the general requirement catalog residual-only: requirements already mapped in project-specific block sections shall not be repeated in a separate mapped-summary subsection.
 8. Formatting reference baseline:
-- Use templates/MPT_IPOS_template.docx as the primary style reference for table of contents structure, internal indexes, and table formatting conventions.
+- Use templates/specification-reference.docx as the primary style reference for table of contents structure, internal indexes, and table formatting conventions.
 - Even when generating Markdown first, keep section ordering, navigation tables, and table layout aligned with that reference template.
 9. Page formatting parity (template-aligned):
 - Mirror the same document-control presentation style used by the template for navigation and control tables.
@@ -156,7 +156,7 @@ authorize additional technical content. Preserve existing topic and owner-scoped
 
 ### Title page
 
-Place these fields below the `Digital Requirements Specification` title, following the first-page presentation convention in `templates/MPT_IPOS_template.docx`:
+Place these fields below the `Digital Requirements Specification` title, following the first-page presentation convention in `templates/specification-reference.docx`:
 - Project subtitle: the project name from `config/project_context.json`.
 - Author: the current Windows user's full display name, resolved at generation time.
 - Date and source specification.

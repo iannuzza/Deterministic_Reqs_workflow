@@ -109,7 +109,7 @@ REQUIRED_INPUTS = [
     "artifacts/stage2_mirco_arc/architecture_crosscheck_report.md",
 ]
 
-DOCX_REFERENCE_TEMPLATE = "templates/MPT_IPOS_template.docx"
+DOCX_REFERENCE_TEMPLATE = "templates/specification-reference.docx"
 
 
 SOURCE_INTERFACE_TABLE_TERMS = (

@@ -1597,6 +1597,15 @@ def _write_architecture_profile_draft(
             for record in reuse["governed_source_context"]["records"]:
                 if record["record_id"] in reuse["eligible_record_ids"]:
                     descriptive_context["records"].append(record)
+    else:
+        from graphical_evidence_pilot import FIGURE_SHEET, REVIEW_FIELDS
+
+        review_workbook = load_workbook(workbook_path)
+        try:
+            review_workbook.create_sheet(FIGURE_SHEET).append(list(REVIEW_FIELDS))
+            review_workbook.save(workbook_path)
+        finally:
+            review_workbook.close()
     from stage1_descriptive_evidence import audit_descriptive_source_context
 
     draft["descriptive_source_audit"] = audit_descriptive_source_context(

@@ -67,7 +67,7 @@ class ProcessLaunchTests(unittest.TestCase):
             ROOT, ["-m", "unittest", *workflow_cli.RETRIEVAL_TESTS], False,
             isolate_gui=True,
         )
-        self.assertIn("tests.test_final_polish", workflow_cli.RETRIEVAL_TESTS)
+        self.assertIn("tests.test_gui_process_activity", workflow_cli.RETRIEVAL_TESTS)
         self.assertEqual(log.call_args.args[1]["exit_code"], 7)
 
     def test_cli_forwards_gui_isolation_to_the_shared_launcher(self):

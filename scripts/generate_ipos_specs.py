@@ -68,7 +68,7 @@ CONFIG = {
     },
 }
 
-DOCX_REFERENCE_TEMPLATE = Path("templates/MPT_IPOS_template.docx")
+DOCX_REFERENCE_TEMPLATE = Path("templates/specification-reference.docx")
 
 
 DIGITAL_ARCHITECTURE_TERMS = (

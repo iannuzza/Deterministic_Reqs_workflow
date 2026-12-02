@@ -92,7 +92,7 @@ REQUIRED_INPUTS = [
 ]
 
 SRS_LATEX_AGENT_SCRIPT = "scripts/run_srs_md_to_latex_agent.py"
-DOCX_REFERENCE_TEMPLATE = "templates/MPT_IPOS_template.docx"
+DOCX_REFERENCE_TEMPLATE = "templates/specification-reference.docx"
 FUNCTION_STOP_WORDS = {
     "a", "and", "are", "as", "at", "by", "for", "from", "in", "into",
     "of", "on", "or", "the", "to", "with",
@@ -3094,15 +3094,17 @@ def _write_srs_markdown(
             normalized_lines.append("")
         normalized_lines.append(line)
     from spec_document_contract import apply_clean_document_presentation
-    lines_rendered = apply_clean_document_presentation(normalized_lines, output_path, "SRS")
-    lines_rendered = _terminate_authored_requirement_blocks(lines_rendered)
+    lines_rendered = _terminate_authored_requirement_blocks(normalized_lines)
+    lines_rendered = apply_clean_document_presentation(lines_rendered, output_path, "SRS")
     lines_rendered = _deduplicate_authored_requirement_blocks(lines_rendered)
     final_registry = _build_heading_registry(lines_rendered)
     lines_rendered, _resolved_navigation_links, _intentional_non_links = _rewrite_internal_links(
         lines_rendered,
         final_registry,
     )
-    lines_rendered = apply_shared_spec_markdown_formatting(lines_rendered, literal_lines=literal_lines)
+    lines_rendered = apply_shared_spec_markdown_formatting(
+        lines_rendered, literal_lines=literal_lines | {"<p>&nbsp;</p>"},
+    )
     metadata_start = lines_rendered.index(f"Author: {document_author}")
     metadata_end = lines_rendered.index(f"Source specification: {source_spec}") + 1
     lines_rendered[metadata_start:metadata_end] = [

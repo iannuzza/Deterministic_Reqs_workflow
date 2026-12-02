@@ -47,7 +47,7 @@ If any required artifact is missing, report it under an explicit "Missing Inputs
 9. Table numbering must start at `Table 1` and remain sequential.
 10. Internal indexes must include project-specific analog sub-block paragraph entries (for example `7.x` entries such as `ADCInterface`).
 11. Formatting reference baseline:
-	- Use `templates/MPT_IPOS_template.docx` as the primary style reference for table of contents structure, internal indexes, and table formatting conventions.
+	- Use `templates/specification-reference.docx` as the primary style reference for table of contents structure, internal indexes, and table formatting conventions.
 	- Even when generating Markdown first, keep section ordering, navigation tables, and table layout aligned with that reference template.
 12. Page formatting parity (template-aligned):
 	- Mirror the same document-control presentation style used by the template for navigation and control tables.
@@ -74,7 +74,7 @@ Use the following structure.
 
 ### Title page
 
-Place these fields below the `Analog Requirements Specification` title, following the first-page presentation convention in `templates/MPT_IPOS_template.docx`:
+Place these fields below the `Analog Requirements Specification` title, following the first-page presentation convention in `templates/specification-reference.docx`:
 - Project subtitle: the project name from `config/project_context.json`.
 - Author: the current Windows user's full display name, resolved at generation time.
 - Date and source specification.

@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 from scripts.workflow_routing import (
     _apply_common_spec_paragraph_layout,
+    _ensure_docx_page_number_footer,
     apply_docx_authored_requirement_formatting,
     apply_docx_common_spec_formatting,
     apply_docx_ipos_requirement_style_guard,
@@ -18,6 +19,28 @@ from scripts.workflow_routing import (
 
 
 class DocxLayoutTests(unittest.TestCase):
+    def test_footer_can_be_added_without_existing_relationship_namespace(self):
+        members = {
+            "word/document.xml": (
+                b'<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+                b"<w:body><w:sectPr></w:sectPr></w:body></w:document>"
+            ),
+            "word/_rels/document.xml.rels": (
+                b'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                b"</Relationships>"
+            ),
+            "[Content_Types].xml": b"<Types></Types>",
+        }
+        _ensure_docx_page_number_footer(members)
+        document = ET.fromstring(members["word/document.xml"])
+        reference = document.find(".//{http://schemas.openxmlformats.org/wordprocessingml/2006/main}footerReference")
+        relationship = ET.fromstring(members["word/_rels/document.xml.rels"])[0]
+        self.assertEqual(
+            reference.get("{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id"),
+            relationship.get("Id"),
+        )
+        self.assertIn("word/" + relationship.attrib["Target"], members)
+
     def test_common_spec_layout_spaces_paragraphs_bolds_headings_and_binds_figures(self):
         word = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
         source = (

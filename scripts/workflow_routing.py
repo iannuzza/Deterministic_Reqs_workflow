@@ -192,7 +192,9 @@ def apply_shared_spec_markdown_formatting(
             for caption, anchor in figures:
                 escaped_caption = caption.replace("[", r"\[").replace("]", r"\]")
                 figure_index.append(f"- [{escaped_caption}](#{anchor})")
-            formatted[index_heading + 1:index_heading + 1] = figure_index + [""]
+            insertion = next((index for index in range(index_heading + 1, len(formatted))
+                              if re.match(r"^#{1,6}\s", formatted[index])), len(formatted))
+            formatted[insertion:insertion] = figure_index + [""]
     return formatted
 
 
@@ -12581,7 +12583,10 @@ def _ensure_docx_page_number_footer(members: Dict[str, bytes]) -> None:
             f'Target="{target}" />'
         )
         relationships = relationships.replace("</Relationships>", relationship + "</Relationships>", 1)
-        reference = f'<w:footerReference w:type="default" r:id="{new_id}"/>'
+        reference = (
+            '<w:footerReference xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" '
+            f'w:type="default" r:id="{new_id}"/>'
+        )
         sectpr = re.search(r"<w:sectPr(?:\s[^>]*)?>", document_xml)
         if sectpr:
             document_xml = document_xml[:sectpr.end()] + reference + document_xml[sectpr.end():]

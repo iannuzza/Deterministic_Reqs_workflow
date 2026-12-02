@@ -1015,7 +1015,7 @@ class ContractDrivenSynthesisTests(unittest.TestCase):
                 import run_srs_gen_spec_agent as srs
                 root = Path(__file__).resolve().parents[1]
                 srs._convert_markdown_to_docx(path, path.with_suffix(".docx"),
-                                             root / "templates" / "MPT_IPOS_template.docx", root)
+                                             root / "templates" / "specification-reference.docx", root)
                 events = drs_document_events(path.with_suffix(".docx"))
                 self.assertTrue(any(event["kind"] == "heading" and event["text"] == "Cedar"
                                     for event in events))

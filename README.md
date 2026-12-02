@@ -100,6 +100,11 @@ Without this file no recovery exceptions apply. Recovered entries require a matc
 
 ## IPOS validation in Final SysML
 
+The generated specification DOCX files use
+`templates/specification-reference.docx`, the neutral Pandoc default style
+reference. Install Pandoc for downstream document generation. Do not copy
+reference files from another project's generated output.
+
 The IPOS document contract report builds one claim plan per call from the
 current functional input. It shares that plan across source projections,
 without caching it across reports. Semantic checks still read back the final

@@ -1150,10 +1150,12 @@ class GovernedDescriptiveScopeTests(unittest.TestCase):
 
         navigation = [
             "### 0.2 Internal index for paragraphs and pages",
+            "Navigation tables follow.",
             "#### Table 3. Section navigation index",
             "## 1. Overview",
         ]
         empty = apply_shared_spec_markdown_formatting(navigation)
+        self.assertLess(empty.index("Navigation tables follow."), empty.index("#### **List of figures**"))
         self.assertLess(empty.index("#### **List of figures**"),
                         empty.index("#### **Table 3. Section navigation index**"))
 

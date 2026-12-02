@@ -309,7 +309,7 @@ class SRSProcessCorrectionTests(unittest.TestCase):
                     contract_fingerprint="synthetic", document_version="1.0",
                     overview_records=evidence["shared_records"], responsibility_evidence=evidence)
             _convert_markdown_to_docx(path, path.with_suffix(".docx"),
-                                      ROOT / "templates" / "MPT_IPOS_template.docx", root)
+                                      ROOT / "templates" / "specification-reference.docx", root)
             report = assess_descriptive_synthesis(path, "SRS", evidence)
             policy = load_descriptive_synthesis_contract("SRS")
             for artifact in (path, path.with_suffix(".docx")):
