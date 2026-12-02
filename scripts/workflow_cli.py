@@ -10,15 +10,18 @@ import argparse
 import json
 import os
 import re
+import sqlite3
 import subprocess
 from process_launch import run_background
 import sys
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Dict, Iterable, List
 
 from approved_snapshot_resolver import resolve_complete_snapshot_id
+from canonical_store import canonical_db_path, connect
 from mapping_review_sync import ensure_mapping_review_pair_synced
 from project_configuration import project_id
 
@@ -74,6 +77,9 @@ CLI_EXAMPLES = """Examples:
 
     # Check status
     python scripts/workflow_cli.py status
+
+    # Initialize or migrate the local canonical database without importing data
+    python scripts/workflow_cli.py init-db
 
     # Recover a stale lock after an interrupted run (preserves all workflow data)
     python scripts/workflow_cli.py recover
@@ -933,6 +939,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_analog.add_argument("--dry-run", action="store_true", help="Print the command without executing it.")
 
     sub.add_parser("status", help="Show workflow CLI status")
+    sub.add_parser("init-db", help="Apply canonical database migrations without importing project data")
     recovery = sub.add_parser("recover", help="Recover a stale/stopped workflow lock without deleting workflow data")
     recovery.add_argument("--stop-owner", action="store_true", help="Explicitly stop the verified locked workflow process tree")
     recovery.add_argument("--expected-pid", type=int, help="PID inspected/confirmed before stopping the locked owner")
@@ -969,6 +976,15 @@ def main() -> int:
 
     try:
         try:
+            if args.command == "init-db":
+                try:
+                    with closing(connect(repo_root)):
+                        pass
+                except (OSError, sqlite3.Error, RuntimeError) as exc:
+                    print(f"ERROR: Cannot initialize canonical database: {exc}", file=sys.stderr)
+                    return EXIT_USAGE
+                print(f"Canonical database initialized: {canonical_db_path(repo_root)}")
+                return EXIT_OK
             if args.command == "run":
                 return cmd_run(args, repo_root)
             if args.command == "validate":

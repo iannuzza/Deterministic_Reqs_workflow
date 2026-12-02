@@ -1,12 +1,16 @@
 import json
 import sqlite3
+import subprocess
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 
 import sys
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
+sys.path.insert(0, str(SCRIPTS))
+from approved_snapshot_resolver import ApprovedResolverError, resolve_complete_authoritative_input
 from canonical_store import (
     canonical_db_path,
     connect,
@@ -21,6 +25,51 @@ from canonical_store import (
 
 
 class CanonicalStoreTests(unittest.TestCase):
+    def test_cli_initializes_an_empty_database_per_workspace(self):
+        def initialize(root: Path) -> None:
+            result = subprocess.run(
+                [sys.executable, str(SCRIPTS / "workflow_cli.py"), "--repo-root", str(root), "init-db"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertTrue(canonical_db_path(root).is_file())
+
+        with tempfile.TemporaryDirectory() as directory:
+            first = Path(directory) / "first"
+            second = Path(directory) / "second"
+            first.mkdir()
+            second.mkdir()
+            for root in (first, second):
+                initialize(root)
+                with closing(sqlite3.connect(canonical_db_path(root))) as connection:
+                    self.assertEqual(connection.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
+                    self.assertEqual(connection.execute("PRAGMA foreign_key_check").fetchall(), [])
+                    statements = connection.execute(
+                        "SELECT 'SELECT COUNT(*) FROM ' || quote(name) FROM sqlite_schema "
+                        "WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name != 'schema_migrations'"
+                    ).fetchall()
+                    self.assertTrue(statements)
+                    for (statement,) in statements:
+                        self.assertEqual(connection.execute(statement).fetchone(), (0,), statement)
+                with self.assertRaisesRegex(ApprovedResolverError, "No complete approved snapshot"):
+                    resolve_complete_authoritative_input(root, "6", project_id=root.name)
+
+            with closing(sqlite3.connect(canonical_db_path(first))) as connection, connection:
+                connection.execute(
+                    "INSERT INTO projects(project_id, project_name, created_at) VALUES (?, ?, ?)",
+                    ("first", "First", "now"),
+                )
+                migrations = connection.execute("SELECT * FROM schema_migrations ORDER BY version").fetchall()
+                self.assertEqual([row[0] for row in migrations], list(range(1, 8)))
+            initialize(first)
+            with closing(sqlite3.connect(canonical_db_path(first))) as connection:
+                self.assertEqual(connection.execute("SELECT project_id FROM projects").fetchall(), [("first",)])
+                self.assertEqual(connection.execute("SELECT * FROM schema_migrations ORDER BY version").fetchall(), migrations)
+            with closing(sqlite3.connect(canonical_db_path(second))) as connection:
+                self.assertEqual(connection.execute("SELECT project_id FROM projects").fetchall(), [])
+
     def test_migration_is_idempotent_and_creates_authoritative_schema(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

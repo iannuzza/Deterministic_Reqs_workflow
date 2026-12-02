@@ -11,6 +11,30 @@ sys.path.insert(0, str(ROOT / "scripts"))
 sys.path.insert(0, str(ROOT))
 
 import run_stage1_requirements_gate1 as runner
+from extract_requirements_ocr import _extract_full_html_text
+
+
+class HtmlSourceExtractionTests(unittest.TestCase):
+    def test_native_html_keeps_requirement_text_and_captions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "primary.html"
+            source.write_text(
+                '<section class="page"><style>.draft { display: none; }</style>'
+                '<p>REQ100: The controller shall report status &amp; retain results.</p>'
+                '<script>const discarded = "draft requirement";</script>'
+                '<p>Table 1: Control parameters</p><p>Figure 1: Sorter architecture</p></section>',
+                encoding="utf-8",
+            )
+            rows, pages, nonempty = _extract_full_html_text(source, root)
+            self.assertEqual((pages, nonempty), (1, 1))
+            self.assertEqual(rows[0][3], "text-extracted")
+            lines = Path(rows[0][2]).read_text(encoding="utf-8").splitlines()
+            self.assertEqual([line.strip() for line in lines if line.strip()], [
+                "REQ100: The controller shall report status & retain results.",
+                "Table 1: Control parameters",
+                "Figure 1: Sorter architecture",
+            ])
 
 
 class CachedStage1RunnerTests(unittest.TestCase):

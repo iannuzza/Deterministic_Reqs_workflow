@@ -145,13 +145,13 @@ def _extract_full_pdf_text(initial_pdf: Path, out_dir: Path, repo_root: Path) ->
 
 
 def _extract_text_from_html_fragment(fragment: str) -> str:
-    no_script = re.sub(r"<script\\b[^>]*>.*?</script>", " ", fragment, flags=re.IGNORECASE | re.DOTALL)
-    no_style = re.sub(r"<style\\b[^>]*>.*?</style>", " ", no_script, flags=re.IGNORECASE | re.DOTALL)
-    with_breaks = re.sub(r"</(p|div|section|br|li|tr|h[1-6])>", "\\n", no_style, flags=re.IGNORECASE)
+    no_script = re.sub(r"<script\b[^>]*>.*?</script>", " ", fragment, flags=re.IGNORECASE | re.DOTALL)
+    no_style = re.sub(r"<style\b[^>]*>.*?</style>", " ", no_script, flags=re.IGNORECASE | re.DOTALL)
+    with_breaks = re.sub(r"</(p|div|section|br|li|tr|h[1-6])>", "\n", no_style, flags=re.IGNORECASE)
     no_tags = re.sub(r"<[^>]+>", " ", with_breaks)
     unescaped = html_lib.unescape(no_tags)
-    compact = re.sub(r"[\\t\\r ]+", " ", unescaped)
-    compact = re.sub(r"\\n\\s*\\n+", "\\n", compact)
+    compact = re.sub(r"[\t\r ]+", " ", unescaped)
+    compact = re.sub(r"\n\s*\n+", "\n", compact)
     return compact.strip()
 
 

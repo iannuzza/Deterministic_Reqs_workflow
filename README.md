@@ -22,15 +22,28 @@ not been certified.
    must match this setting.
 5. Put the new project's source documents in the ignored `specs/` directory
    and set `source_spec_path` in `config/project_context.json` to the primary
-   document (for example, `specs/primary.html`).
+   document (for example, `specs/primary.html`). If the source uses explicit
+   requirement IDs, set `requirement_id_rules.source_req_id_patterns` and
+   `requirement_id_rules.table_req_id_patterns` to lists of regexes matching
+   the IDs used in the text and tables.
 6. Copy `config/stage2_mirco_arc_profile.example.json` to
    `config/stage2_mirco_arc_profile.json`. Replace the example block definitions
    and mapping terms with the project's initial taxonomy. Stage 1 updates this
    local seed; it is not an approved architecture or a snapshot.
-7. Run
-   `python scripts/extract_requirements_ocr.py` to prepare the extraction
-   index. Run `python scripts/workflow_cli.py --help` to see available stages
-   and validators, or open the local GUI with `python scripts/workflow_gui.py`.
+7. Run `python scripts/workflow_cli.py init-db` to initialize the local
+   canonical SQLite database (`data/canonical/canonical_store.sqlite`).
+   In a fresh clone only the migration history is populated. Running the
+   command again applies any pending migrations; it does not import data or
+   reset an existing database. Keep one clone and one canonical database
+   per project. Do not copy a database, approval or snapshot into a new project.
+8. Prepare and validate the first requirements summary with
+   `python scripts/workflow_cli.py run --stage 1`. It builds the OCR extracts
+   and the RAG index from the new source documents, separately from the
+   canonical database. The Stage 0 ontology runner consumes that summary;
+   on a fresh project, run `python scripts/workflow_cli.py run --stage 0`
+   after the summary is validated. Run `python scripts/workflow_cli.py --help`
+   for the other stages and validators, or open the local GUI with
+   `python scripts/workflow_gui.py`.
    Keep source documents, generated indexes, approved snapshots and runtime
    configuration out of version control.
 
