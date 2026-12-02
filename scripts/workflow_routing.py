@@ -4924,7 +4924,9 @@ def compose_deterministic_srs_summary(evidence: Mapping, *, section: str = "5") 
         "source_owners": owners, "shared_sources": selected,
         "paragraphs": paragraphs, "paragraphs_sha256": stable_payload_hash(paragraphs),
         "derivation": "deterministic_source_bound_prose_v1",
-        "gaps": [] if paragraphs else ["No supported source-derived purpose/organization summary; no prose fallback."],
+        "gaps": [] if paragraphs else [
+            f"SRS_SUMMARY_EVIDENCE_MISSING: No supported source-derived summary for section {section} (no prose fallback)."
+        ],
     }
 
 

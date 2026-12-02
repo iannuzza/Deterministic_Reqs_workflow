@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 import test_responsibility_synthesis as responsibility_tests
+from spec_document_contract import apply_clean_document_presentation, publication_text_is_accounted
 from workflow_routing import (
     compose_deterministic_srs_summary, compose_srs_support_content,
     load_srs_subsystem_summary, validate_srs_subsystem_summary,
@@ -13,6 +14,21 @@ from workflow_routing import (
 
 
 class SRSSubsystemSummaryTests(unittest.TestCase):
+    def test_missing_summary_diagnostics_stay_out_of_publication(self):
+        evidence = {**self.evidence, "shared_records": []}
+        gaps = [compose_deterministic_srs_summary(evidence, section=section)["gaps"][0]
+                for section in ("3", "5")]
+        self.assertNotEqual(*gaps)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "srs.md"
+            rendered = "\n".join(apply_clean_document_presentation(
+                ["# SRS", *(f"- {gap}" for gap in gaps)], path, "SRS",
+            ))
+            audit = json.loads(path.with_name("descriptive_publication_audit.json").read_text(encoding="utf-8"))
+        self.assertEqual(rendered.strip(), "# SRS")
+        for gap in gaps:
+            self.assertTrue(publication_text_is_accounted(gap, rendered, "", audit))
+
     def setUp(self):
         helper = responsibility_tests.ResponsibilitySynthesisTests()
         self.evidence = {**helper.evidence(), "document": "SRS"}

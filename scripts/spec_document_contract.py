@@ -39,7 +39,8 @@ IPOS_CONTRACT_RULES = frozenset({"section_roles", "functional_claims", "informat
 
 PUBLICATION_REVIEW_MARKERS = re.compile(
     r"\b(?:need clarification|requires? clarification|not specified|not described|"
-    r"TBD(?:-\d+)?|TBC|clarification|to be clarified|placeholder|insufficient|unresolved|SRS_(?:CATALOG|POWER)_[A-Z_]+)\b", re.I,
+    r"TBD(?:-\d+)?|TBC|clarification|to be clarified|placeholder|insufficient|unresolved|"
+    r"SRS_(?:CATALOG|POWER)_[A-Z_]+|SRS_SUMMARY_EVIDENCE_MISSING)\b", re.I,
 )
 
 

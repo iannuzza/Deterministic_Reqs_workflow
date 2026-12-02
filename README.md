@@ -69,6 +69,14 @@ not been certified.
    This is an approval step, not part of `init-db`. Run Stage 2 after
    canonical intake; downstream generation still requires the normal
    architecture mapping review and approved snapshot.
+   Before freezing, check that the source PDF includes descriptive evidence
+   for the SRS overview: system purpose, capabilities, architectural
+   domains, external boundaries and operating concept. Review the
+   extracted descriptive content and approve its applicable SRS
+   destinations in the architecture workbook. Normative mappings alone
+   do not supply this prose. If the evidence is missing, revise the source
+   and repeat the normal intake and review rather than editing the
+   snapshot or generated SRS.
    Keep source documents, generated indexes, approved snapshots and runtime
    configuration out of version control.
 
