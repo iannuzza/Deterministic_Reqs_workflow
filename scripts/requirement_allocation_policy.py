@@ -28,6 +28,20 @@ LINEAGE_MODES = frozenset({
     "split_lineage",
 })
 
+TARGET_DOMAINS = {
+    "SRS": "system", "DRS": "digital", "ARS": "analog",
+    "Digital IPOS": "digital", "Analog IPOS": "analog",
+}
+
+
+def target_domain(owning_target: str) -> str:
+    """Resolve consumer domain from approved allocation, not source category labels."""
+    try:
+        return TARGET_DOMAINS[owning_target]
+    except KeyError:
+        raise ValueError("Allocation target has no engineering consumer domain: " + owning_target) from None
+
+
 TOPIC_POLICIES = {
     "local_clock_reset": ("Digital IPOS",),
     "local_register_access": ("Digital IPOS",),

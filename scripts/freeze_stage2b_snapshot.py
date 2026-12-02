@@ -19,6 +19,7 @@ from pre_freeze_coherence_gate import evaluate as evaluate_pre_freeze_gate
 from validate_source_to_stage2b_coherence import validate as validate_source_coherence
 from validate_stage2_profile import validate_approval_evidence
 from approved_snapshot_resolver import validate_governed_source_context
+from governed_descriptive_scope import project_shared_descriptive_uses, validate_projected_shared_use
 
 
 def _sha256(path: Path) -> str:
@@ -34,25 +35,47 @@ def _read(path: Path) -> list[dict[str, str]]:
         return [{key: (value or "").strip() for key, value in row.items()} for row in csv.DictReader(handle)]
 
 
-def _register_approved_profiles(repo_root: Path, project_id: str, reviewer: str) -> None:
+def _validate_srs_descriptive_projections(profile: dict) -> None:
+    records = [
+        dict(record, snapshot_id="pre-freeze", admission_state="admitted")
+        for record in profile.get("governed_source_context", {}).get("records", ())
+        if record.get("review_decision") == "approved"
+    ]
+    findings: dict[str, None] = {}
+    for record in project_shared_descriptive_uses(records, document="SRS"):
+        try:
+            validate_projected_shared_use(record, document="SRS", domain=record["domain"])
+        except ValueError as error:
+            findings[str(error)] = None
+    if findings:
+        raise RuntimeError("Stage 2B blocked: invalid approved SRS descriptive excerpts: " + "; ".join(findings))
+
+
+def _register_approved_profiles(repo_root: Path, project_id: str, reviewer: str, *,
+                                architecture_profile: dict | None = None) -> None:
     """Persist the configurations explicitly approved by the snapshot reviewer."""
     profiles = {
         "vocabulary": repo_root / "config/domain_vocabulary.json",
         "taxonomy": repo_root / "config/ontology_role_taxonomy.json",
         "architecture": repo_root / "config/stage2_mirco_arc_profile.json",
     }
+    payloads = {}
+    for kind, path in profiles.items():
+        if not path.exists():
+            raise RuntimeError(f"Required {kind} profile is missing: {path}")
+        payload = (architecture_profile if kind == "architecture" and architecture_profile is not None
+                   else json.loads(path.read_text(encoding="utf-8")))
+        if not isinstance(payload, dict):
+            raise RuntimeError(f"Required {kind} profile is not a JSON object: {path}")
+        if kind == "architecture":
+            findings = validate_governed_source_context(payload)
+            if findings:
+                raise RuntimeError("Invalid governed source context: " + "; ".join(findings))
+            _validate_srs_descriptive_projections(payload)
+        payloads[kind] = payload
     connection = connect(repo_root)
     try:
-        for kind, path in profiles.items():
-            if not path.exists():
-                raise RuntimeError(f"Required {kind} profile is missing: {path}")
-            payload = json.loads(path.read_text(encoding="utf-8"))
-            if not isinstance(payload, dict):
-                raise RuntimeError(f"Required {kind} profile is not a JSON object: {path}")
-            if kind == "architecture":
-                findings = validate_governed_source_context(payload)
-                if findings:
-                    raise RuntimeError("Invalid governed source context: " + "; ".join(findings))
+        for kind, payload in payloads.items():
             content_fingerprint = fingerprint(payload)
             profile_revision_id = f"profile-{kind}-{content_fingerprint[:24]}"
             connection.execute(
@@ -65,7 +88,7 @@ def _register_approved_profiles(repo_root: Path, project_id: str, reviewer: str)
                     profile_revision_id,
                     project_id,
                     kind,
-                    path.name,
+                    profiles[kind].name,
                     content_fingerprint[:12],
                     json.dumps(payload, sort_keys=True),
                     content_fingerprint,
@@ -104,8 +127,20 @@ def freeze(repo_root: Path, reviewer: str) -> Path:
     )
     if approval_findings:
         raise RuntimeError("Stage 2A approval evidence is stale or incomplete: " + "; ".join(approval_findings))
+    from frozen_review import bind_approved_crop_revisions, collect_review_bundle
+    from ipos_documentation import apply_approved_documentation
+
+    architecture_profile = apply_approved_documentation(
+        repo_root, json.loads((repo_root / "config/stage2_mirco_arc_profile.json").read_text(encoding="utf-8")),
+    )
+
+    review_bundle = collect_review_bundle(
+        repo_root, repo_root / "artifacts/stage1_specs/architecture_mapping_preview.xlsx",
+        architecture_profile,
+    )
+    review_bundle = bind_approved_crop_revisions(repo_root, review_bundle, project_id)
     coverage = validate_pre_freeze_coverage(repo_root, project_id=project_id)
-    _register_approved_profiles(repo_root, project_id, reviewer)
+    _register_approved_profiles(repo_root, project_id, reviewer, architecture_profile=architecture_profile)
     connection = connect(repo_root)
     try:
         revision_rows = connection.execute("SELECT current_revision_id FROM canonical_requirements WHERE project_id = ? AND current_revision_id IS NOT NULL ORDER BY canonical_requirement_id", (project_id,)).fetchall()
@@ -123,6 +158,7 @@ def freeze(repo_root: Path, reviewer: str) -> Path:
         retrieval={"version": str(retrieval_payload.get("version") or "1"), "hash": fingerprint(retrieval_payload)},
         semantic_enabled=bool(retrieval_payload.get("semantic_enabled", False)),
         semantic_fallback_enabled=bool(retrieval_payload.get("semantic_fallback_enabled", False)),
+        review_bundle=review_bundle,
     )
     print(json.dumps({"snapshot_id": snapshot_id, "project_id": project_id, "canonical_revisions": len(revision_rows), "approved_mappings": len(mapping_rows), "pre_freeze_coverage": coverage["status"]}, indent=2))
     return repo_root / "data/canonical/canonical_store.sqlite"

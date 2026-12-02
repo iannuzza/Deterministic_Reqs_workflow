@@ -17,6 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from retrieval.embeddings import LocalHashEmbeddingModel, LocalSentenceTransformerEmbedding
 from retrieval.fusion import fuse_lexical_normalized_semantic
 from retrieval.semantic_index import ExactCosineIndex, SemanticIndexUnavailable, semantic_search
+from retrieval.index_store import chunk_index_fingerprint, rag_database_path
 try:
     from approved_vocabulary import approved_stopwords, load_approved_vocabulary
 except ModuleNotFoundError:
@@ -178,6 +179,19 @@ def _load_semantic_resources(repo_root: Path, args: argparse.Namespace, project_
     index_path = Path(str(index_value))
     if not index_path.is_absolute():
         index_path = repo_root / index_path
+    manifest = json.loads((index_path / "manifest.json").read_text(encoding="utf-8"))
+    database = Path(args.db_path) if getattr(args, "db_path", None) else rag_database_path(repo_root)
+    if not database.is_absolute():
+        database = repo_root / database
+    evidence = sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)
+    try:
+        unified = evidence.execute(
+            "SELECT 1 FROM sqlite_master WHERE name='rag_indexed_sources'",
+        ).fetchone()
+    finally:
+        evidence.close()
+    if unified and manifest.get("rag_chunk_fingerprint") != chunk_index_fingerprint(database):
+        raise SemanticIndexUnavailable("Semantic index is stale or unbound to the unified RAG; rebuild it before semantic retrieval.")
     index = ExactCosineIndex.load(index_path)
     model_type = config.get("model_type", "local_sentence_transformer")
     if model_type == "local_hash":
@@ -193,7 +207,7 @@ def _load_semantic_resources(repo_root: Path, args: argparse.Namespace, project_
     return index, model
 
 
-def _semantic_chunk_rows(conn: sqlite3.Connection, candidates: list[dict], columns: set[str]) -> list[dict]:
+def _semantic_chunk_rows(conn: sqlite3.Connection, candidates: list[dict], columns: set[str], **filters) -> list[dict]:
     """Adapt semantic chunk entities to the legacy evidence-row shape."""
     result: list[dict] = []
     for candidate in candidates:
@@ -204,6 +218,8 @@ def _semantic_chunk_rows(conn: sqlite3.Connection, candidates: list[dict], colum
         if row is None:
             continue
         values = dict(zip((item[1] for item in conn.execute("PRAGMA table_info(chunks)").fetchall()), row))
+        if any(value is not None and values.get(key) != value for key, value in filters.items()):
+            continue
         result.append({
             "chunk_id": values.get("id"),
             "source_file": values.get("source_file", ""),
@@ -214,6 +230,7 @@ def _semantic_chunk_rows(conn: sqlite3.Connection, candidates: list[dict], colum
             "chunk_index": values.get("chunk_index", ""),
             "chunk_text": values.get("chunk_text", ""),
             "semantic_score": candidate["semantic_score"],
+            "source_sha256": values.get("source_sha256", ""),
         })
     return result
 
@@ -271,8 +288,21 @@ def _requirement_id_mapping_check(repo_root: Path, query: str, rows: list[dict])
     return result
 
 
-def _fetch_lexical(conn: sqlite3.Connection, query: str, top_k: int, columns: set[str]) -> list[dict]:
+def _source_filters(columns: set[str], filters: dict) -> tuple[str, list[str]]:
+    conditions, values = [], []
+    for field in ("source_file", "source_sha256", "source_type"):
+        if filters.get(field) is not None:
+            if field not in columns:
+                raise ValueError(f"The retrieval index lacks {field}; update the index before filtering it.")
+            conditions.append(f"c.{field}=?")
+            values.append(filters[field])
+    return "".join(" AND " + condition for condition in conditions), values
+
+
+def _fetch_lexical(conn: sqlite3.Connection, query: str, top_k: int, columns: set[str], **filters) -> list[dict]:
     section_expr, source_type_expr, normalized_terms_expr = _metadata_selects(columns)
+    condition, parameters = _source_filters(columns, filters)
+    revision = "c.source_sha256" if "source_sha256" in columns else "''"
     rows = conn.execute(
         f"""
         SELECT
@@ -284,14 +314,15 @@ def _fetch_lexical(conn: sqlite3.Connection, query: str, top_k: int, columns: se
             {normalized_terms_expr} AS normalized_terms,
             c.chunk_index,
             c.chunk_text,
-            bm25(chunk_fts) AS score
+            bm25(chunk_fts) AS score,
+            {revision} AS source_sha256
         FROM chunk_fts
         JOIN chunks c ON c.id = CAST(chunk_fts.chunk_id AS INTEGER)
-        WHERE chunk_fts MATCH ?
+        WHERE chunk_fts MATCH ? {condition}
         ORDER BY score
         LIMIT ?
         """,
-        (query, top_k),
+        (query, *parameters, top_k),
     ).fetchall()
     return [
         {
@@ -304,15 +335,18 @@ def _fetch_lexical(conn: sqlite3.Connection, query: str, top_k: int, columns: se
             "chunk_index": row[6],
             "chunk_text": row[7],
             "lexical_score": row[8],
+            "source_sha256": row[9],
         }
         for row in rows
     ]
 
 
-def _fetch_normalized(conn: sqlite3.Connection, query_terms: str, top_k: int, columns: set[str]) -> list[dict]:
+def _fetch_normalized(conn: sqlite3.Connection, query_terms: str, top_k: int, columns: set[str], **filters) -> list[dict]:
     if not query_terms or not _table_exists(conn, "chunk_terms_fts"):
         return []
     section_expr, source_type_expr, normalized_terms_expr = _metadata_selects(columns)
+    condition, parameters = _source_filters(columns, filters)
+    revision = "c.source_sha256" if "source_sha256" in columns else "''"
     rows = conn.execute(
         f"""
         SELECT
@@ -324,14 +358,15 @@ def _fetch_normalized(conn: sqlite3.Connection, query_terms: str, top_k: int, co
             {normalized_terms_expr} AS normalized_terms,
             c.chunk_index,
             c.chunk_text,
-            bm25(chunk_terms_fts) AS score
+            bm25(chunk_terms_fts) AS score,
+            {revision} AS source_sha256
         FROM chunk_terms_fts
         JOIN chunks c ON c.id = CAST(chunk_terms_fts.chunk_id AS INTEGER)
-        WHERE chunk_terms_fts MATCH ?
+        WHERE chunk_terms_fts MATCH ? {condition}
         ORDER BY score
         LIMIT ?
         """,
-        (query_terms, top_k),
+        (query_terms, *parameters, top_k),
     ).fetchall()
     return [
         {
@@ -344,6 +379,7 @@ def _fetch_normalized(conn: sqlite3.Connection, query_terms: str, top_k: int, co
             "chunk_index": row[6],
             "chunk_text": row[7],
             "normalized_score": row[8],
+            "source_sha256": row[9],
         }
         for row in rows
     ]
@@ -387,6 +423,9 @@ def main() -> int:
     )
     parser.add_argument("--rrf-k", type=int, default=60, help="RRF stabilizing constant for hybrid retrieval.")
     parser.add_argument("--db-path", default=None, help="RAG SQLite database path")
+    parser.add_argument("--source-file", help="Filter by exact indexed source_file identity")
+    parser.add_argument("--source-sha256", help="Filter by the exact source revision SHA-256")
+    parser.add_argument("--source-type", choices=("text", "table", "figure"), help="Filter the retrieved evidence type")
     parser.add_argument(
         "--output",
         default=None,
@@ -452,17 +491,18 @@ def main() -> int:
         columns = _chunk_columns(conn)
         normalized_query = _controlled_terms(args.query, domain_vocabulary)
         normalized_match_query = _fts_or_query(normalized_query)
+        filters = {"source_file": args.source_file, "source_sha256": args.source_sha256, "source_type": args.source_type}
         if args.mode == "lexical":
-            rows = _fetch_lexical(conn, args.query, args.top_k, columns)
+            rows = _fetch_lexical(conn, args.query, args.top_k, columns, **filters)
             for rank, row in enumerate(rows, start=1):
                 row["rank_lexical"] = rank
         elif args.mode == "normalized":
-            rows = _fetch_normalized(conn, normalized_match_query, args.top_k, columns)
+            rows = _fetch_normalized(conn, normalized_match_query, args.top_k, columns, **filters)
             for rank, row in enumerate(rows, start=1):
                 row["rank_normalized"] = rank
         elif args.mode == "hybrid":
-            lexical_rows = _fetch_lexical(conn, args.query, args.lexical_top_k, columns)
-            normalized_rows = _fetch_normalized(conn, normalized_match_query, args.normalized_top_k, columns)
+            lexical_rows = _fetch_lexical(conn, args.query, args.lexical_top_k, columns, **filters)
+            normalized_rows = _fetch_normalized(conn, normalized_match_query, args.normalized_top_k, columns, **filters)
             rows = _rrf_fuse(lexical_rows, normalized_rows, args.top_k, args.rrf_k)
         else:
             semantic_rows = []
@@ -475,12 +515,12 @@ def main() -> int:
                     embedding_model=model,
                     entity_types={"chunk"},
                 )
-                semantic_rows = _semantic_chunk_rows(conn, [candidate.__dict__ for candidate in candidates], columns)
+                semantic_rows = _semantic_chunk_rows(conn, [candidate.__dict__ for candidate in candidates], columns, **filters)
             if args.mode == "semantic":
                 rows = semantic_rows[:args.top_k]
             else:
-                lexical_rows = _fetch_lexical(conn, args.query, args.lexical_top_k, columns)
-                normalized_rows = _fetch_normalized(conn, normalized_match_query, args.normalized_top_k, columns)
+                lexical_rows = _fetch_lexical(conn, args.query, args.lexical_top_k, columns, **filters)
+                normalized_rows = _fetch_normalized(conn, normalized_match_query, args.normalized_top_k, columns, **filters)
                 protected_ids = _protected_exact_ids(args.query, lexical_rows + normalized_rows)
                 rows = fuse_lexical_normalized_semantic(
                     lexical_rows,
@@ -513,7 +553,7 @@ def main() -> int:
                     embedding_model=model,
                     entity_types={"chunk"},
                 )
-                semantic_rows = _semantic_chunk_rows(conn, [candidate.__dict__ for candidate in candidates], columns)
+                semantic_rows = _semantic_chunk_rows(conn, [candidate.__dict__ for candidate in candidates], columns, **filters)
                 if args.mode == "hybrid":
                     rows = fuse_lexical_normalized_semantic(
                         [], [], semantic_rows, final_top_k=args.top_k, rrf_k=args.rrf_k
@@ -524,6 +564,17 @@ def main() -> int:
                 if fallback_used:
                     for row in rows:
                         row["recovery_mode"] = "hybrid-semantic" if args.mode == "hybrid" else "semantic"
+        if _table_exists(conn, "source_evidence_pages"):
+            for row in rows:
+                stored = conn.execute(
+                    "SELECT 1 FROM source_evidence_pages WHERE source_file=? AND sha256=? AND page=?",
+                    (row["source_file"], row.get("source_sha256", ""), row["page"]),
+                ).fetchone()
+                if stored:
+                    row["original_image_reference"] = (
+                        f"rag://source/{row['source_sha256']}/page/{row['page']}; "
+                        f"source_file={row['source_file']}"
+                    )
     finally:
         conn.close()
 
@@ -567,6 +618,8 @@ def main() -> int:
                     f"- page: {row['page']}",
                     f"- section: {row.get('section') or '(unknown)'}",
                     f"- source_type: {row.get('source_type') or 'text'}",
+                    f"- source_sha256: {row.get('source_sha256') or '(legacy/unbound)'}",
+                    f"- original_image_reference: {row.get('original_image_reference') or '(not cached)'}",
                     f"- chunk_index: {row['chunk_index']}",
                     f"- rank_lexical: {row.get('rank_lexical', '(not returned)')}",
                     f"- rank_normalized: {row.get('rank_normalized', '(not returned)')}",

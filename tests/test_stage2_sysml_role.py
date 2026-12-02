@@ -4,6 +4,7 @@ import tempfile
 import csv
 import json
 import hashlib
+import re
 import tkinter as tk
 from tkinter import ttk
 from pathlib import Path
@@ -12,7 +13,7 @@ from unittest.mock import patch, MagicMock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from validate_downstream_coherence import resolve_sysml_materialization_scope, sysml_materialization_findings, _check_sysml_requirement_coverage, downstream_contract_fingerprint
-from generate_architecture_sysml import build_block_model, build_model, build_digital_subsystem_model, build_shared_model, sysml_header
+from generate_architecture_sysml import build_block_model, build_model, build_digital_subsystem_model, build_shared_model, descriptive_doc, sysml_header
 from review_architecture_sysml import _review
 from workflow_gui import WorkflowGUI
 from approved_snapshot_resolver import ApprovedResolverError
@@ -617,7 +618,7 @@ class Stage2SysmlRoleTests(unittest.TestCase):
             self.assertEqual(receipt["summary_json_sha256"], hashlib.sha256(summary.read_bytes()).hexdigest())
             self.assertEqual(receipt["summary_excel_sha256"], hashlib.sha256(workbook.read_bytes()).hexdigest())
 
-    def test_final_sysml_readiness_runs_immediately_after_generation_and_logs_excel(self):
+    def test_final_sysml_early_failure_assesses_readiness_once_and_logs_excel(self):
         import run_final_sysml_phase as phase
         import readiness_checklist as policy
         import validate_downstream_coherence as central
@@ -636,7 +637,7 @@ class Stage2SysmlRoleTests(unittest.TestCase):
             output = io.StringIO()
             with redirect_stdout(output):
                 self.assertEqual(phase.main(), 1)
-            self.assertEqual(events[:5], ["sync", "Final SysML generation", "checklist", "reports", "Final SysML structural review"])
+            self.assertEqual(events, ["sync", "Final SysML generation", "Final SysML structural review", "checklist", "reports"])
             self.assertIn("[REPORT] Open SysML readiness Excel: ", output.getvalue())
             self.assertIn("readiness_summary.xlsx", output.getvalue())
             stamp.assert_not_called()
@@ -672,7 +673,8 @@ class Stage2SysmlRoleTests(unittest.TestCase):
                     stamp.assert_called_once()
                     self.assertLess(events.index("Final SysML structural review"), events.index("stamp"))
                     self.assertLess(events.index("stamp"), events.index("Final SysML central coherence validation"))
-                    self.assertEqual("Final SysML readiness declaration validation" in events, coherence_exit == 0)
+                    self.assertEqual(events, ["Final SysML generation", "Final SysML structural review",
+                                              "assess", "stamp", "Final SysML central coherence validation"])
                     self.assertEqual("Final SysML phase: PASS" in output.getvalue(), coherence_exit == 0)
                     if coherence_exit == 0:
                         self.assertIn("implementation readiness: NOT_READY", output.getvalue())
@@ -1014,10 +1016,22 @@ class Stage2SysmlRoleTests(unittest.TestCase):
                 models[block.name] = resolve_sysml_descriptive_model(root, contract, block=block.name, domain=domain)
                 block.path.write_text(sysml_header(scope.snapshot_id, scope.fingerprint) + build_block_model(block.name, {}, [], [], [], scope=scope, descriptive_sections=models[block.name]["sections"]), encoding="utf-8")
             scope.manifest_path.write_text(json.dumps({"descriptive_model_version": "governed-ipos-shared-v1", "descriptive_models": models}), encoding="utf-8")
-            self.assertEqual(central.check_sysml_governed_overviews(root, contract, scope), [])
-            path = scope.blocks[0].path
-            path.write_text(path.read_text(encoding="utf-8").replace("Acquisition domain", "Routing domain"), encoding="utf-8")
-            self.assertIn("SYSML_GOVERNED_DESCRIPTION_CHANGED:" + scope.blocks[0].name, central.check_sysml_governed_overviews(root, contract, scope))
+            block = scope.blocks[0]
+            with patch("sysml_projection_cache._cache_root", return_value=root / "cache"), \
+                    patch.dict("os.environ", {"SYSML_READINESS_FULL": "0"}):
+                self.assertEqual(central.check_sysml_governed_overviews(root, contract, scope), [])
+                with patch("workflow_routing.build_ipos_claim_plan", side_effect=AssertionError("expected cached full audit")):
+                    self.assertEqual(central.check_sysml_governed_overviews(root, contract, scope), [])
+                    models[block.name]["audit"][0]["reason"] = "modified audit"
+                    scope.manifest_path.write_text(json.dumps({"descriptive_model_version": "governed-ipos-shared-v1",
+                                                              "descriptive_models": models}), encoding="utf-8")
+                    self.assertEqual(central.check_sysml_governed_overviews(root, contract, scope),
+                                     ["SYSML_GOVERNED_DESCRIPTION_AUDIT_CHANGED:" + block.name])
+                    text = block.path.read_text(encoding="utf-8")
+                    block.path.write_text(text.replace("governedOverview:", "governedOverview:tampered_", 1),
+                                          encoding="utf-8")
+                    self.assertIn("SYSML_GOVERNED_DESCRIPTION_CHANGED:" + block.name,
+                                  central.check_sysml_governed_overviews(root, contract, scope))
 
     def test_missing_assessment_and_duplicate_declarations_fail_closed(self):
         import validate_downstream_coherence as central
@@ -1089,6 +1103,45 @@ class Stage2SysmlRoleTests(unittest.TestCase):
                 review_path.write_bytes(b"changed residual review")
                 self.assertTrue(central.check_sysml_readiness_declarations(root, contract, scope))
 
+    def test_sysml_projection_reuse_checks_current_inputs_and_isolates_results(self):
+        from dataclasses import replace
+        from sysml_generation_service import resolve_sysml_descriptive_model, reuse_sysml_descriptive_models
+        import workflow_routing as routing
+
+        functional = routing.build_ipos_functional_input(
+            "Core", {"Function": "Process samples", "Inputs": "samples", "Outputs": "results"},
+            [], domain="digital",
+        )
+        current = functional
+        contract = SimpleNamespace(
+            snapshot_id="selected",
+            ipos_descriptive_input=lambda *args, **kwargs: current,
+        )
+        rules = routing._ipos_document_contract()
+        root = Path(__file__).resolve().parents[1]
+
+        def resolve():
+            return resolve_sysml_descriptive_model(root, contract, block="Core", domain="digital")
+
+        with patch.object(routing, "_ipos_document_contract", return_value=rules), \
+                patch.object(routing, "build_ipos_claim_plan", wraps=routing.build_ipos_claim_plan) as build:
+            with reuse_sysml_descriptive_models():
+                first = resolve()
+                original = resolve()
+                first["residuals"].append({"kind": "caller-local"})
+                with reuse_sysml_descriptive_models():
+                    self.assertEqual(resolve(), original)
+                build.assert_called_once_with(functional)
+
+                current = replace(functional, inputs="filtered samples")
+                resolve()
+                self.assertEqual(build.call_count, 2)
+                rules["sha256"] = "changed template"
+                resolve()
+                self.assertEqual(build.call_count, 3)
+            resolve()
+            self.assertEqual(build.call_count, 4)
+
     def test_readiness_json_round_trip_preserves_qualifiers_and_rejects_real_changes(self):
         import validate_downstream_coherence as central
 
@@ -1153,6 +1206,143 @@ class Stage2SysmlRoleTests(unittest.TestCase):
                 central.stamp_final_readiness(root, assessment)
                 self.assertEqual(scope.system_path.read_text(encoding="utf-8").splitlines()[0], "// " + central.READINESS_NOT_READY)
                 self.assertEqual(central.check_sysml_readiness_declarations(root, contract, scope), [])
+
+    def test_sysml_descriptive_comments_wrap_without_changing_content(self):
+        import validate_downstream_coherence as central
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            contract, scope, _ = self.materialized_fixture(root)
+            paragraphs = [
+                "The approved block processes samples and preserves their ordering. " * 8,
+                "#### Internal function\n" + "The function reports completion after processing. " * 8,
+                "Comment delimiters such as */ remain safely escaped.",
+            ]
+            model = {"sections": {"functionality": paragraphs}}
+            models = {block.name: model for block in scope.blocks}
+            for block in scope.blocks:
+                text = build_block_model(block.name, {}, [], [], [], scope=scope,
+                                         descriptive_sections=model["sections"])
+                block.path.write_text(text, encoding="utf-8")
+                overviews = re.findall(r"doc /\* governedOverview:functionality part=(\d+)/(\d+) \|([\s\S]*?)\*/;", text)
+                self.assertGreater(len(overviews), 1)
+                self.assertEqual(" ".join(" ".join(body.split()) for _number, _total, body in overviews),
+                                 " ".join(" ".join(paragraph.split()) for paragraph in paragraphs).replace("*/", "* /"))
+                for index, (number, total, body) in enumerate(overviews, 1):
+                    self.assertEqual((number, total), (str(index), str(len(overviews))))
+                    self.assertLessEqual(max(map(len, body.splitlines())), 100)
+                    self.assertLessEqual(len(body.strip().splitlines()), 7)
+                self.assertIn("            #### Internal function\n", text)
+                self.assertEqual(text.count("part def "), 1)
+            scope.manifest_path.write_text(json.dumps({
+                "descriptive_model_version": "governed-ipos-shared-v1", "descriptive_models": models,
+            }), encoding="utf-8")
+            with patch("sysml_generation_service.resolve_sysml_descriptive_model", return_value=model):
+                self.assertEqual(central.check_sysml_governed_overviews(root, contract, scope), [])
+                path = scope.blocks[0].path
+                original = path.read_text(encoding="utf-8")
+                pattern = r"doc /\* governedOverview:functionality part=\d+/\d+ \|[\s\S]*?\*/;"
+                fragments = re.findall(pattern, original)
+                legacy_doc = "doc /* governedOverview:functionality | " + " ".join(
+                    " ".join(paragraph.split()) for paragraph in paragraphs
+                ).replace("*/", "* /") + " */;"
+                legacy = re.sub(pattern, lambda match: legacy_doc if match.start() == original.index(fragments[0]) else "", original)
+                path.write_text(legacy, encoding="utf-8")
+                self.assertEqual(central.check_sysml_governed_overviews(root, contract, scope), [])
+                changes = {
+                    "wording": original.replace("preserves their ordering", "discards their ordering", 1),
+                    "role": original.replace("governedOverview:functionality", "governedOverview:other", 1),
+                    "duplicate": original + fragments[0],
+                    "missing": original.replace(fragments[-1], ""),
+                    "reordered": re.sub(pattern, lambda _match, parts=iter(reversed(fragments)): next(parts), original),
+                    "number": original.replace("part=1/", "part=2/", 1),
+                    "total": original.replace(f"part=1/{len(fragments)}", "part=1/99", 1),
+                    "mixed": original.replace(f" part=1/{len(fragments)}", "", 1),
+                    "malformed": original.replace("part=1/", "part=0/", 1),
+                }
+                for case, changed in changes.items():
+                    with self.subTest(case=case):
+                        path.write_text(changed, encoding="utf-8")
+                        self.assertIn("SYSML_GOVERNED_DESCRIPTION_CHANGED:" + scope.blocks[0].name,
+                                      central.check_sysml_governed_overviews(root, contract, scope))
+
+    def test_sysml_description_parts_prefer_existing_paragraphs_and_enumerations(self):
+        sentence = "The function preserves approved sample ordering and reports completion."
+        paragraphs = [
+            f"{index}. " + (sentence + " ") * 6
+            for index in range(1, 4)
+        ]
+        text = descriptive_doc("governedOverview:internal_functions", paragraphs)
+        parts = re.findall(r"doc /\* governedOverview:internal_functions part=(\d+)/(\d+) \|([\s\S]*?)\*/;", text)
+        self.assertGreaterEqual(len(parts), 3)
+        for index, (number, total, body) in enumerate(parts, 1):
+            self.assertEqual((number, total), (str(index), str(len(parts))))
+            self.assertTrue(body.strip().endswith("."))
+            self.assertLessEqual(len(body.strip().splitlines()), 7)
+        rendered_paragraphs = [
+            " ".join(paragraph.split())
+            for _number, _total, body in parts
+            for paragraph in re.split(r"\n\s*\n", body.strip())
+        ]
+        self.assertEqual(rendered_paragraphs, [
+            (f"{index}. " if pair == 0 else "") + sentence + " " + sentence
+            for index in range(1, 4) for pair in range(3)
+        ])
+        self.assertEqual(" ".join(" ".join(body.split()) for _number, _total, body in parts),
+                         " ".join(" ".join(paragraph.split()) for paragraph in paragraphs))
+
+    def test_sysml_description_adds_blank_paragraphs_after_two_existing_sentences(self):
+        paragraph = "First sentence. Second sentence. Third sentence. Fourth sentence. Fifth sentence. Sixth sentence."
+        text = descriptive_doc("governedOverview:scope", [paragraph])
+        body = re.search(r"doc /\* governedOverview:scope \|([\s\S]*?)\*/;", text).group(1)
+        self.assertEqual([
+            " ".join(part.split()) for part in re.split(r"\n\s*\n", body.strip())
+        ], [
+            "First sentence. Second sentence.",
+            "Third sentence. Fourth sentence.",
+            "Fifth sentence. Sixth sentence.",
+        ])
+
+    def test_sysml_description_starts_inline_enumerations_in_separate_paragraphs(self):
+        paragraph = "Existing introduction: 1. First item. 2. Second item; 3) Third item."
+        text = descriptive_doc("governedOverview:scope", [paragraph])
+        body = re.search(r"doc /\* governedOverview:scope \|([\s\S]*?)\*/;", text).group(1)
+        self.assertEqual([
+            " ".join(part.split()) for part in re.split(r"\n\s*\n", body.strip())
+        ], [
+            "Existing introduction:",
+            "1. First item.",
+            "2. Second item;",
+            "3) Third item.",
+        ])
+        self.assertEqual(" ".join(body.split()), paragraph)
+
+    def test_sysml_description_parts_split_long_paragraphs_at_existing_full_stops(self):
+        paragraph = "#### Existing function.\n" + " ".join(
+            f"The existing sentence number {index} preserves approved sampling order and reports completion."
+            for index in range(1, 21)
+        )
+        text = descriptive_doc("governedOverview:internal_functions", [paragraph])
+        parts = re.findall(r"doc /\* governedOverview:internal_functions part=(\d+)/(\d+) \|([\s\S]*?)\*/;", text)
+        self.assertGreater(len(parts), 1)
+        self.assertTrue(parts[0][2].strip().startswith("#### Existing function.\n            The existing sentence"))
+        for index, (number, total, body) in enumerate(parts, 1):
+            self.assertEqual((number, total), (str(index), str(len(parts))))
+            self.assertTrue(body.strip().endswith("."))
+            self.assertLessEqual(len(body.strip().splitlines()), 7)
+            if index > 1:
+                self.assertTrue(body.strip().startswith("The existing sentence"))
+        self.assertEqual(" ".join(" ".join(body.split()) for _number, _total, body in parts),
+                         " ".join(paragraph.split()))
+
+    def test_sysml_description_keeps_long_sentences_and_identifiers_intact(self):
+        sentence = "The complete description preserves " + "approved words " * 100 + "identifier_" * 20 + "."
+        text = descriptive_doc("governedOverview:scope", [sentence])
+        self.assertEqual(text.count("doc /*"), 1)
+        self.assertNotIn("part=", text)
+        body = re.search(r"doc /\* governedOverview:scope \|([\s\S]*?)\*/;", text).group(1)
+        self.assertEqual(" ".join(body.split()), sentence)
+        self.assertGreater(len(body.strip().splitlines()), 7)
+        self.assertIn("identifier_" * 20, body)
 
     def test_sysml_uses_governed_ipos_descriptions_without_inventing_parts(self):
         from workflow_routing import build_ipos_functional_input
@@ -1227,7 +1417,7 @@ class Stage2SysmlRoleTests(unittest.TestCase):
                 patch("workflow_gui.tk.Toplevel") as dialog, patch("workflow_gui.tk.StringVar") as selected, \
                 patch("workflow_gui.ttk.Frame"), patch("workflow_gui.ttk.Label"), \
                 patch("workflow_gui.ttk.Combobox") as combo, patch("workflow_gui.ttk.Button") as button, \
-                patch("workflow_gui.messagebox.showerror") as error:
+                patch.object(gui, "_show_error") as error:
             selected.return_value.get.return_value = label
             dialog.return_value.wait_window.side_effect = lambda: next(
                 call.kwargs["command"] for call in button.call_args_list if call.kwargs.get("text") == "Use Snapshot"
@@ -1292,12 +1482,22 @@ class Stage2SysmlRoleTests(unittest.TestCase):
 
     def test_missing_snapshot_does_not_crash_gui_sysml_scope(self):
         gui = object.__new__(WorkflowGUI)
+        gui._latest_approved_snapshot_id = MagicMock(return_value=None)
         error = ApprovedResolverError("No complete approved snapshot is available. Checked: none")
-        with patch("workflow_gui.resolve_sysml_materialization_scope", side_effect=error) as resolve:
+        with tempfile.TemporaryDirectory() as directory, patch("workflow_gui.REPO_ROOT", Path(directory)), \
+                patch("workflow_gui.resolve_sysml_materialization_scope", side_effect=error) as resolve:
             self.assertIsNone(gui._get_sysml_materialization_scope())
             self.assertEqual(gui._concrete_sysml_block_paths(), [])
             self.assertFalse(gui._sysml_block_file_is_concrete(Path("historical.sysml")))
             self.assertEqual(gui.sysml_scope_diagnostic, str(error))
+            historical = Path(directory) / "artifacts/stage2_mirco_arc/sysml/blocks/historical.sysml"
+            historical.parent.mkdir(parents=True)
+            historical.write_text("// Snapshot ID: old\npackage Historical {}", encoding="utf-8")
+            self.assertEqual(gui._concrete_sysml_block_paths(), [historical])
+            self.assertFalse(gui._sysml_block_file_is_concrete(historical))
+            label = gui._sysml_navigation_label(historical, "historical")
+            self.assertIn("READ-ONLY / historical/unverified", label)
+            self.assertIn("Model: old | Workflow: unresolved", label)
             resolve.assert_called_once()
 
     def test_missing_snapshot_is_not_a_current_sysml_review(self):
@@ -1309,6 +1509,8 @@ class Stage2SysmlRoleTests(unittest.TestCase):
         window.withdraw()
         try:
             gui = object.__new__(WorkflowGUI)
+            gui.workflow_snapshot_id = scope.snapshot_id
+            gui.sysml_scope_snapshot_id = scope.snapshot_id
             gui.sysml_materialization_scope = scope
             gui.sysml_scope_diagnostic = ""
             gui.sysml_selected_block = None
@@ -1326,7 +1528,9 @@ class Stage2SysmlRoleTests(unittest.TestCase):
                 gui._refresh_sysml_architecture()
                 self.assertEqual(set(gui.sysml_file_choice_paths.values()), {block.path for block in scope.blocks})
                 for block in scope.blocks:
-                    gui.sysml_file_choice_var.set(block.path.relative_to(root).as_posix())
+                    choice = next(label for label, path in gui.sysml_file_choice_paths.items() if path == block.path)
+                    self.assertEqual(choice, block.path.relative_to(root).as_posix())
+                    gui.sysml_file_choice_var.set(choice)
                     gui._on_sysml_file_choice()
                     self.assertEqual(gui.sysml_viewer.get("1.0", "end-1c"), block.path.read_text(encoding="utf-8"))
                     parent = next(item for item in gui.sysml_hierarchy_tree.get_children(gui.sysml_hierarchy_tree.get_children()[0])
@@ -1335,7 +1539,9 @@ class Stage2SysmlRoleTests(unittest.TestCase):
                                 if gui.sysml_hierarchy_tree.item(item, "text") == block.name)
                     gui.sysml_hierarchy_tree.selection_set(item)
                     gui._on_sysml_hierarchy_select()
-                    self.assertEqual(gui.sysml_file_var.get(), block.path.relative_to(root).as_posix())
+                    self.assertEqual(gui.sysml_file_var.get(), gui._sysml_navigation_label(
+                        block.path, block.path.relative_to(root).as_posix()))
+                    self.assertIn("READ-ONLY / snapshot-bound; readiness not assessed", gui.sysml_file_var.get())
                     self.assertEqual(gui.sysml_viewer.get("1.0", "end-1c"), block.path.read_text(encoding="utf-8"))
                 window.update_idletasks()
         finally:
@@ -1392,6 +1598,8 @@ class Stage2SysmlRoleTests(unittest.TestCase):
                 review = _review(scope.system_path, model_dir, root, root, root, root, root, scope=scope)
             self.assertTrue(all(row["status"] == "PASS" for row in review), review)
             gui = object.__new__(WorkflowGUI)
+            gui.workflow_snapshot_id = scope.snapshot_id
+            gui.sysml_scope_snapshot_id = scope.snapshot_id
             gui.sysml_materialization_scope = scope
             gui.sysml_scope_diagnostic = ""
             with patch("workflow_gui.REPO_ROOT", root):
@@ -1423,6 +1631,8 @@ class Stage2SysmlRoleTests(unittest.TestCase):
             root = Path(directory)
             _, scope, _ = self.materialized_fixture(root)
             gui = object.__new__(WorkflowGUI)
+            gui.workflow_snapshot_id = scope.snapshot_id
+            gui.sysml_scope_snapshot_id = scope.snapshot_id
             gui.sysml_materialization_scope = scope
             gui.sysml_scope_diagnostic = ""
             gui.sysml_selected_block = None
@@ -1436,6 +1646,10 @@ class Stage2SysmlRoleTests(unittest.TestCase):
                 ("sysml_hierarchy_window_canvas", gui._draw_sysml_hierarchy_window, "sysml_hierarchy_node"),
             ):
                 canvas = MagicMock()
+                canvas.bbox.return_value = (0, 0, 200, 100)
+                canvas.winfo_width.return_value = 800
+                canvas.winfo_height.return_value = 600
+                canvas.tk.splitlist.return_value = (0, 0, 1200, 900)
                 setattr(gui, attribute, canvas)
                 canvas.find_withtag.return_value = (1,)
                 with patch("workflow_gui.REPO_ROOT", root):
@@ -1448,7 +1662,9 @@ class Stage2SysmlRoleTests(unittest.TestCase):
                         gui._select_sysml_file.assert_called_with(block.path)
                     emitted_tags = [call.kwargs.get("tags", ()) for call in canvas.create_rectangle.call_args_list]
                     for block in scope.blocks:
-                        self.assertIn((tag, block.node if tag == "sysml_node" else block.path.as_posix()), emitted_tags)
+                        expected_tags = ((tag, block.node) if tag == "sysml_node" else
+                                         (tag, block.path.as_posix(), "sysml_hierarchy_path:" + block.path.as_posix()))
+                        self.assertIn(expected_tags, emitted_tags)
 
     def test_resolved_extra_and_duplicate_parts_are_not_hidden(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1479,6 +1695,49 @@ class Stage2SysmlRoleTests(unittest.TestCase):
             self.assertIn("SYSML_SCOPE_IPOS_DOCUMENT_MISSING: Control Engine", scope.findings)
             self.assertTrue(any("OUT_OF_SCOPE_IPOS" in finding for finding in scope.findings))
             self.assertEqual(scope.blocks[0].name, "Control Engine")
+
+    def test_sysml_documentary_figure_links_share_assets_and_require_correct_placement(self):
+        import base64
+        import hashlib
+        from snapshot_publication import sysml_figure_documentation, validate_sysml_publication
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            digital = root / "DigitalSubsystem.sysml"
+            block_path = root / "blocks" / "control.sysml"
+            block_path.parent.mkdir()
+            block = SimpleNamespace(path=block_path, definition="Control", name="Control", target="Digital IPOS")
+            scope = SimpleNamespace(blocks=(block,), digital_path=digital,
+                                    system_path=root / "System.sysml", system_definition="System")
+            data = b"frozen image bytes"
+            digest = hashlib.sha256(data).hexdigest()
+            figure = {"candidate_id": "candidate", "caption": "Diagram", "asset_sha256": digest}
+            payload = {"figures": [], "assets": {digest: base64.b64encode(data).decode("ascii")}}
+
+            def figures(_payload, document, *, block="", domain=""):
+                return [figure, figure] if document == "IPOS" and domain == "digital" else []
+
+            with patch("snapshot_publication.figure_destinations", side_effect=figures), patch(
+                "ipos_documentation.descriptive_blocks",
+                side_effect=lambda _profile, domain: {"BIST Controller": {}, "ISPU": {}} if domain == "digital" else {},
+            ):
+                digital_links = sysml_figure_documentation(payload, digital, "DRS", model_dir=root,
+                                                            domain="digital", scope=scope)
+                block_links = sysml_figure_documentation(payload, block_path, "IPOS", model_dir=root,
+                                                           domain="digital", block="Control")
+                self.assertEqual(len(digital_links), 2)
+                for owner, line in zip(("BIST Controller", "ISPU"), digital_links):
+                    self.assertIn(f"{owner} (IPOS documentation only): Diagram](<figure_images/", line)
+                self.assertEqual(len(block_links), 1)
+                self.assertIn("](<../figure_images/", block_links[0])
+                self.assertEqual(list(root.rglob("*.png")), [root / "figure_images" / (digest[:24] + ".png")])
+                block_path.write_text("\n".join(["part def Control {", *block_links, "}"]), encoding="utf-8")
+                digital.write_text("\n".join(["part def DigitalSubsystem {", *digital_links, "}"]), encoding="utf-8")
+                validate_sysml_publication(root, "selected", scope, frozen_payload=payload)
+                digital.write_text("\n".join(["part def DigitalSubsystem {", digital_links[0],
+                                              "requirement def Nested {", digital_links[1], "}", "}"]), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "missing for DigitalSubsystem"):
+                    validate_sysml_publication(root, "selected", scope, frozen_payload=payload)
 
     def test_valid_empty_scope_and_ambiguous_manifest_are_explicit(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1513,6 +1772,98 @@ class Stage2SysmlRoleTests(unittest.TestCase):
         for text in (rules, skill):
             self.assertIn("sole architectural authority", text)
             self.assertIn("Stage 2 SysML is derived", text)
+
+    def test_central_readiness_reuses_only_global_core_and_rejects_ocr_drift(self):
+        from contextlib import ExitStack
+        from ipos_blocker_review import review_paths
+        import validate_downstream_coherence as central
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            contract, scope, model = self.readiness_fixture(root)
+            contract.selection = {}
+            for relative in central.TRACE_ARTIFACTS.values():
+                trace = root / relative
+                trace.parent.mkdir(parents=True, exist_ok=True)
+                if not trace.exists():
+                    trace.write_text("", encoding="utf-8")
+            index = root / "artifacts/stage1_requirements/ocr_extracts/index.csv"
+            index.parent.mkdir(parents=True)
+            index.write_text("before\n", encoding="utf-8")
+            page = index.parent / "source_p1.txt"
+            page.write_text("page before\n", encoding="utf-8")
+            block = scope.blocks[0].name
+            _workbook, review_manifest, _companion = review_paths(root, block)
+            review_manifest.parent.mkdir(parents=True)
+            review_manifest.write_text("{}", encoding="utf-8")
+            model_path = "sysml_generation_service.resolve_sysml_descriptive_model"
+            review_data = {"future_source_updates": [], "notes": []}
+            with patch.object(central, "resolve_downstream_contract", return_value=contract), \
+                    patch.object(central, "validate", return_value={"decision": "PASS", "findings": []}), \
+                    patch(model_path, return_value=model), \
+                    patch("ipos_blocker_review.read_blocker_review", return_value=review_data) as review:
+                assessment = central.assess_final_readiness(root, "selected")
+                review.assert_called_once_with(root, snapshot_id="selected", block=block, require_saved=False)
+                central.stamp_final_readiness(root, assessment)
+            with ExitStack() as stack:
+                stack.enter_context(patch.object(central, "resolve_downstream_contract", return_value=contract))
+                stack.enter_context(patch.object(central, "resolve_sysml_materialization_scope", return_value=scope))
+                stack.enter_context(patch(model_path, return_value=model))
+                stack.enter_context(patch("ipos_blocker_review.read_blocker_review", return_value=review_data))
+                for name in ("_check_snapshot_and_allocations", "_check_ledger", "_check_srs_artifact_coherence",
+                             "_check_sysml_requirement_coverage", "_check_trace_artifact",
+                             "_check_ipos_authored_requirement_format", "_check_generator_inference",
+                             "_check_ipos_descriptive_policy", "_check_ipos_cross_document_description_reuse",
+                             "check_sysml_governed_overviews", "validate_drs_document_contract",
+                             "validate_document_author_fields"):
+                    stack.enter_context(patch.object(central, name, return_value=[]))
+                for name in ("_check_approved_function_coverage", "_check_ipos_source_port_coverage", "_check_sysml_artifacts"):
+                    stack.enter_context(patch.object(central, name, side_effect=lambda *args: ([], {})))
+                for name in ("run_drs_gen_spec_agent.validate_drs_descriptive_artifacts",
+                             "workflow_routing.validate_srs_system_overview",
+                             "workflow_routing.validate_shared_descriptive_artifacts",
+                             "stage1_descriptive_evidence.extract_stage1_descriptive_evidence",
+                             "stage1_descriptive_evidence.validate_stage1_descriptive_records",
+                             "snapshot_publication.validate_sysml_publication"):
+                    stack.enter_context(patch(name, return_value=[]))
+                ledger = stack.enter_context(patch.object(central, "_check_ledger", return_value=[]))
+                assess = stack.enter_context(patch.object(central, "_assess_readiness_from_coherence",
+                                                         wraps=central._assess_readiness_from_coherence))
+                verify = central._check_sysml_readiness_declarations
+                with patch.object(central, "_check_sysml_readiness_declarations",
+                                  side_effect=lambda root, contract, scope, assess, **kwargs: verify(
+                                      root, contract, scope,
+                                      lambda: central.assess_final_readiness(root, contract.snapshot_id), **kwargs)):
+                    baseline = central.validate(root, "selected")
+                self.assertEqual(ledger.call_count, 2)
+                self.assertEqual(baseline["decision"], "PASS")
+                ledger.reset_mock()
+                assess.reset_mock()
+                self.assertEqual(central.validate(root, "selected"), baseline)
+                ledger.assert_called_once()
+                assess.assert_called_once()
+
+                ledger.reset_mock()
+                central.validate(root, "selected", "digital", "core")
+                self.assertEqual(ledger.call_count, 2)  # Scoped validation plus independent global check.
+
+                for path in (index, page):
+                    with self.subTest(path=path.name):
+                        assess.reset_mock()
+                        previous = path.read_bytes()
+
+                        def change_input(*args):
+                            path.write_bytes(b"changed during the core pass\n")
+                            return []
+
+                        ledger.side_effect = change_input
+                        try:
+                            result = central.validate(root, "selected")
+                        finally:
+                            path.write_bytes(previous)
+                        self.assertIn("SYSML_READINESS_ASSESSMENT_STALE", result["findings"])
+                        self.assertEqual(result["decision"], "BLOCK_DOWNSTREAM")
+                        assess.assert_not_called()
 
 
 if __name__ == "__main__":

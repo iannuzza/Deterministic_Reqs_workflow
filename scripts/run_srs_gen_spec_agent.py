@@ -16,6 +16,7 @@ import json
 import re
 import shutil
 import subprocess
+from process_launch import run_background
 import sys
 import tempfile
 import traceback
@@ -24,11 +25,12 @@ from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, List, Mapping, Optional, Set, Tuple
+from typing import Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 from workflow_routing import (
     apply_docx_authored_requirement_formatting,
     apply_docx_common_spec_formatting,
+    apply_shared_spec_markdown_formatting,
     GENERATED_SPEC_VERSION,
     cascade_retained_context,
     csv_cell_text,
@@ -40,7 +42,11 @@ from workflow_routing import (
     SRS_SYSTEM_OVERVIEW_HEADINGS,
     assemble_descriptive_summary,
     compose_srs_system_overview,
+    shared_document_descriptive_contributions,
+    write_shared_descriptive_audit,
+    validate_shared_descriptive_artifacts,
     compose_srs_support_content,
+    load_srs_subsystem_summary,
     SRS_INTRODUCTORY_SECTIONS,
     write_descriptive_audit,
     read_retained_rows,
@@ -1764,23 +1770,6 @@ def _terminate_authored_requirement_blocks(lines: List[str]) -> List[str]:
     return normalize_authored_requirement_blocks(lines, ("SRS",))
 
 
-def _ensure_subparagraph_heading_spacing(lines: List[str]) -> List[str]:
-    """Insert visible spacing before numbered sub-paragraph headings."""
-    out: List[str] = []
-    sub_heading_re = re.compile(r"^#{4,6}\s+\d+(?:\.\d+){1,}\.?.*")
-
-    for line in lines:
-        if sub_heading_re.match(_to_text(line).strip()):
-            while out and not _to_text(out[-1]).strip():
-                out.pop()
-            if out and _to_text(out[-1]).strip() != "<p>&nbsp;</p>":
-                out.extend(["", "<p>&nbsp;</p>", ""])
-            out.append(line)
-            continue
-        out.append(line)
-    return out
-
-
 def _ensure_table_block_spacing(lines: List[str]) -> List[str]:
     """Ensure markdown table blocks are isolated for stable DOCX rendering."""
     out: List[str] = []
@@ -2216,8 +2205,15 @@ def _write_srs_markdown(
     document_version: str,
     catalog_entries: Optional[List[Dict[str, str]]] = None,
     catalog_findings: Optional[List[str]] = None,
+    overview_records: Optional[Sequence[Mapping[str, object]]] = None,
+    responsibility_evidence: Optional[Mapping] = None,
+    subsystem_summary: Optional[Mapping] = None,
+    system_overview_summary: Optional[Mapping] = None,
 ) -> None:
     output_path.parent.mkdir(parents=True, exist_ok=True)
+    if overview_records is None:
+        overview_records = tuple(record for record in descriptive_records
+                                 if record.get("record_type") == "governed_shared_use")
     today = datetime.now().strftime("%Y-%m-%d")
     render_block_functions = {
         (row.get("Block") or "").strip(): (row.get("Function") or "").strip()
@@ -2327,6 +2323,8 @@ def _write_srs_markdown(
     support_sections, support_audit = compose_srs_support_content(
         project_name, snapshot_id, catalog_entries or [], catalog_findings or [],
         _structured_srs_low_power_records(_resolve_repo_root(), function_rows),
+        subsystem_summary=subsystem_summary,
+        system_overview_summary=system_overview_summary,
     )
     output_path.with_name("descriptive_srs_content_audit.json").write_text(
         json.dumps(support_audit, indent=2, ensure_ascii=True) + "\n", encoding="utf-8",
@@ -2439,10 +2437,11 @@ def _write_srs_markdown(
     lines.append(f"## {project_name} {{#project-name}}")
     lines.append("")
     lines.append(f"Author: {document_author}")
-    lines.append("")
     lines.append(f"Date: {today}")
+    lines.append("")
     lines.append(f"Snapshot ID: {snapshot_id}")
     lines.append(f"Downstream contract fingerprint: {contract_fingerprint}")
+    lines.append("")
     lines.append(f"Source specification: {source_spec}")
     lines.append("")
 
@@ -2468,7 +2467,7 @@ def _write_srs_markdown(
             continue
 
         # Artifact-synthesized sections replace template directive text.
-        if not approved_srs_source_ids or sec_num in SRS_INTRODUCTORY_SECTIONS or sec_num in {"3.1", "3.3", "4.1", "5.1", "5.5", "6.3", "6.4"}:
+        if not approved_srs_source_ids or sec_num in SRS_INTRODUCTORY_SECTIONS or sec_num in {"3", "3.1", "3.3", "4.1", "5", "5.1", "5.5", "6.3", "6.4"}:
             _append_section_with_template_body(lines, level, title, [])
         else:
             _append_section_with_template_body(lines, level, title, body)
@@ -2559,23 +2558,43 @@ def _write_srs_markdown(
             lines.append(marker_tot)
             lines.append("")
 
+        elif sec_num == "3":
+            for paragraph in support_sections["3"]:
+                lines.extend([paragraph, ""])
+
         elif sec_num == "3.1":
             overview_audit: List[Dict[str, str]] = []
+            synthesis_proposals: List[Dict] = []
+            proposed_review_sections: Dict[str, List[str]] = {}
             overview_sections = compose_srs_system_overview(
-                descriptive_records,
+                overview_records,
                 mode_rows=mode_rows,
                 interface_rows=[{
                     **row,
                     "source": f"artifacts/stage2_mirco_arc/interface_catalog.csv:row {index}",
                     "scope": "architecture",
                 } for index, row in enumerate(interface_rows, start=2)],
-                power_records=[
-                    *_structured_srs_low_power_records(_resolve_repo_root(), function_rows),
-                    *descriptive_records,
-                ],
+                power_records=overview_records,
                 block_names=list(render_block_functions),
                 audit_rows=overview_audit,
+                evidence=responsibility_evidence,
+                proposal_rows=synthesis_proposals,
+                review_sections=proposed_review_sections,
             )
+            if responsibility_evidence is not None:
+                from workflow_routing import compose_document_responsibilities, structural_owner_rows
+                responsibilities, responsibility_audit = compose_document_responsibilities(
+                    responsibility_evidence, document="SRS")
+                output_path.with_name("responsibility_synthesis_audit.json").write_text(
+                    json.dumps(responsibility_audit, indent=2), encoding="utf-8")
+                output_path.with_name("descriptive_synthesis_proposals.json").write_text(
+                    json.dumps({"snapshot_id": snapshot_id, "authority": False,
+                                "proposals": synthesis_proposals,
+                                "review_sections": proposed_review_sections,
+                                "review_inventory": {domain: list(structural_owner_rows(
+                                    responsibility_evidence, domain=domain)) for domain in ("analog", "digital")},
+                                "review_status": "NON_AUTHORITATIVE_DESTINATION_REVIEW_REQUIRED"},
+                                indent=2), encoding="utf-8")
             audit_path = output_path.with_name("descriptive_system_overview_audit.csv")
             with audit_path.open("w", encoding="utf-8", newline="") as audit_handle:
                 audit_writer = csv.DictWriter(audit_handle, fieldnames=[
@@ -2590,12 +2609,14 @@ def _write_srs_markdown(
                 if not heading.startswith("3.1 "):
                     lines.extend([f"### {heading}", ""])
                 if heading.startswith("3.6 ") and support_sections["3.6"]:
+                    lines.extend(item for item in support_sections["3.6"] if not item.startswith("|"))
                     for item in overview_sections[heading]:
                         if not item.startswith("- **Clock and reset**"):
                             for sentence in item.split("\n")[1:]:
                                 lines.extend([sentence.removeprefix("  - "), ""])
                     lines.extend(["", "| Domain | Type | Control | Functional Role | Power Conditions |",
-                                  "|---|---|---|---|---|", *support_sections["3.6"], ""])
+                                  "|---|---|---|---|---|",
+                                  *(item for item in support_sections["3.6"] if item.startswith("|")), ""])
                     lines.extend(item for item in overview_sections[heading] if item.startswith("- **Clock and reset**"))
                 else:
                     lines.extend(overview_sections[heading])
@@ -2603,6 +2624,10 @@ def _write_srs_markdown(
 
         elif sec_num == "4.1":
             lines.extend(support_sections["4.1"] or ["No analog block catalog entries have a resolved classification in the selected architecture context."])
+            lines.append("")
+
+        elif sec_num == "5":
+            lines.extend(support_sections["5"])
             lines.append("")
 
         elif sec_num == "5.1":
@@ -3030,10 +3055,15 @@ def _write_srs_markdown(
         lines_rendered,
         heading_registry,
     )
-    lines_rendered = [line for item in lines_rendered for line in _to_text(item).replace("•", "-").split("\n")]
+    shared_sections = shared_document_descriptive_contributions(descriptive_records, document="SRS")
+    literal_lines = {line for statements in shared_sections.values() for statement in statements
+                     for line in statement.split("\n")}
+    lines_rendered = [
+        line if line in literal_lines else line.replace("•", "-")
+        for item in lines_rendered for line in _to_text(item).split("\n")
+    ]
     lines_rendered = _ensure_blank_line_between_paragraphs(lines_rendered)
     lines_rendered = _ensure_requirement_block_spacing(lines_rendered)
-    lines_rendered = _ensure_subparagraph_heading_spacing(lines_rendered)
     lines_rendered = _ensure_table_block_spacing(lines_rendered)
     lines_rendered = _insert_visible_paragraph_spacers(lines_rendered)
     normalized_lines: List[str] = []
@@ -3054,6 +3084,15 @@ def _write_srs_markdown(
         lines_rendered,
         final_registry,
     )
+    lines_rendered = apply_shared_spec_markdown_formatting(
+        lines_rendered, literal_lines=literal_lines, space_subheadings=True)
+    metadata_start = lines_rendered.index(f"Author: {document_author}")
+    metadata_end = lines_rendered.index(f"Source specification: {source_spec}") + 1
+    lines_rendered[metadata_start:metadata_end] = [
+        f"Author: {document_author}", f"Date: {today}", "",
+        f"Snapshot ID: {snapshot_id}", f"Downstream contract fingerprint: {contract_fingerprint}", "",
+        f"Source specification: {source_spec}",
+    ]
     rendered_text = "\n".join(lines_rendered) + "\n"
     rendered_text = re.sub(r"(?m)^([^\n]+:)\n(\d+(?:\.\d+)+[.:]?\s+)", r"\1\n\n\2", rendered_text)
     output_path.write_text(rendered_text, encoding="utf-8")
@@ -3162,7 +3201,8 @@ def _convert_markdown_to_docx(
     ]
     if reference_template_path is not None:
         cmd[6:6] = ["--reference-doc", str(reference_template_path)]
-    rc = subprocess.run(cmd, cwd=repo_root).returncode
+    cmd.extend(["--resource-path", str(markdown_path.parent)])
+    rc = run_background(cmd, cwd=repo_root).returncode
     if rc != 0:
         raise RuntimeError(f"SRS md->docx conversion failed with exit code {rc}")
     apply_docx_authored_requirement_formatting(output_docx_path, ("SRS",))
@@ -3263,7 +3303,7 @@ def main() -> int:
     _append_log(repo_root, script_name, "START")
 
     guard_cmd = [sys.executable, "scripts/guard_stage2_plus_spec_independence.py", "--quiet"]
-    guard_rc = subprocess.run(guard_cmd, cwd=repo_root).returncode
+    guard_rc = run_background(guard_cmd, cwd=repo_root).returncode
     if guard_rc != 0:
         print("SRS agent run: FAIL (Stage 2+ source-spec independence guard failed)")
         _append_log(repo_root, script_name, f"FAIL stage2_plus_guard_exit={guard_rc}")
@@ -3279,6 +3319,10 @@ def main() -> int:
         snapshot_id=args.snapshot_id,
     )
     downstream_contract = resolve_downstream_contract(repo_root, requirement_input.snapshot_id)
+    from frozen_review import resolve_review_bundle
+    from snapshot_publication import publish_spec, validate_spec_publication
+
+    figure_payload = resolve_review_bundle(repo_root, requirement_input.snapshot_id)
     coherence = validate_generation_inputs(repo_root, requirement_input.snapshot_id)
     if coherence["decision"] != "PASS":
         raise RuntimeError(f"Downstream snapshot coherence blocked SRS generation: {coherence['finding_count']} findings")
@@ -3553,6 +3597,7 @@ def main() -> int:
             profile="srs",
         )
         write_low_power_audit(out_srs_md.with_name("descriptive_low_power_audit.csv"), low_power_audit)
+        descriptive_records.extend(downstream_contract.shared_descriptive_context(repo_root, document="SRS"))
         _write_srs_markdown(
             out_srs_md,
             template_file,
@@ -3586,14 +3631,32 @@ def main() -> int:
             document_version,
             catalog_entries=catalog_entries,
             catalog_findings=catalog_findings,
+            overview_records=downstream_contract.shared_descriptive_context(repo_root, document="SRS"),
+            responsibility_evidence=downstream_contract.synthesis_evidence(repo_root, document="SRS"),
+            subsystem_summary=load_srs_subsystem_summary(repo_root, requirement_input.snapshot_id),
+            system_overview_summary=load_srs_subsystem_summary(
+                repo_root, requirement_input.snapshot_id, section="3"),
         )
+        publish_spec(repo_root, requirement_input.snapshot_id, out_srs_md, "SRS", frozen_payload=figure_payload)
+        write_shared_descriptive_audit(out_srs_md, descriptive_records, document="SRS",
+                                      snapshot_id=requirement_input.snapshot_id)
         docx_generated = False
         if shutil.which("pandoc") is None:
             raise RuntimeError("pandoc is required for SRS DOCX generation but is not available on PATH")
         if docx_reference_template is not None and not docx_reference_template.exists():
             raise FileNotFoundError(f"Missing DOCX reference template: {docx_reference_template}")
         _convert_markdown_to_docx(out_srs_md, out_srs_docx, docx_reference_template, repo_root)
+        validate_spec_publication(repo_root, requirement_input.snapshot_id, out_srs_md, out_srs_docx, "SRS",
+                                  frozen_payload=figure_payload)
+        from workflow_routing import write_descriptive_writing_quality
+        with out_srs_md.with_name("descriptive_system_overview_audit.csv").open(
+                encoding="utf-8", newline="") as handle:
+            write_descriptive_writing_quality(out_srs_md, "SRS", csv.DictReader(handle))
         docx_generated = True
+        shared_findings = validate_shared_descriptive_artifacts(
+            repo_root, out_srs_md, document="SRS", snapshot_id=requirement_input.snapshot_id)
+        if shared_findings:
+            raise RuntimeError("SRS shared descriptive crosscheck failed: " + "; ".join(shared_findings))
         status = _write_stage_report(
             out_stage_report,
             present_inputs,
@@ -3607,7 +3670,7 @@ def main() -> int:
         )
 
         latex_cmd = [sys.executable, SRS_LATEX_AGENT_SCRIPT]
-        latex_rc = subprocess.run(latex_cmd, cwd=repo_root).returncode
+        latex_rc = run_background(latex_cmd, cwd=repo_root).returncode
         if latex_rc != 0:
             raise RuntimeError(f"SRS md->latex conversion failed with exit code {latex_rc}")
 
@@ -3617,12 +3680,14 @@ def main() -> int:
             "--snapshot-id",
             requirement_input.snapshot_id,
         ]
-        srs_crosscheck_rc = subprocess.run(srs_crosscheck_cmd, cwd=repo_root).returncode
+        srs_crosscheck_rc = run_background(srs_crosscheck_cmd, cwd=repo_root,
+                                        ).returncode
         if srs_crosscheck_rc != 0:
             raise RuntimeError(f"SRS crosscheck failed with exit code {srs_crosscheck_rc}")
 
         srs_latex_crosscheck_cmd = [sys.executable, "scripts/run_srs_latex_crosscheck_agent.py"]
-        srs_latex_crosscheck_rc = subprocess.run(srs_latex_crosscheck_cmd, cwd=repo_root).returncode
+        srs_latex_crosscheck_rc = run_background(srs_latex_crosscheck_cmd, cwd=repo_root,
+                                              ).returncode
         if srs_latex_crosscheck_rc != 0:
             raise RuntimeError(f"SRS LaTeX crosscheck failed with exit code {srs_latex_crosscheck_rc}")
     except Exception as exc:
@@ -3662,4 +3727,3 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
-

@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import json
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Iterable, Mapping
 
 from openpyxl import Workbook
@@ -20,6 +21,20 @@ REPORT_FIELD_PRIORITY = (
     "requirement_id", "source_req_id", "canonical_id", "parent_id", "block",
     "classification", "requirement_statement", "statement", "status", "notes",
 )
+
+
+def _save_snapshot_workbook(workbook: Workbook, output_path: Path) -> None:
+    with NamedTemporaryFile(dir=output_path.parent, suffix=".xlsx", delete=False) as handle:
+        temporary = Path(handle.name)
+    try:
+        workbook.save(temporary)
+        try:
+            temporary.replace(output_path)
+        except OSError as exc:
+            raise RuntimeError(f"Cannot replace traceability workbook {output_path}. Close it if open and retry the report.") from exc
+    finally:
+        workbook.close()
+        temporary.unlink(missing_ok=True)
 
 
 def _ordered_fields(rows: list[dict[str, object]]) -> list[str]:
@@ -291,7 +306,7 @@ def generate_snapshot_report(
                             cell.number_format = '0.0"%"'
         workbook.properties.title = f"{report_kind} catalog export" if source_catalog_path else f"{report_kind} snapshot report"
         workbook.properties.subject = f"Stage 1 catalog: {source_catalog_path}" if source_catalog_path else f"Derived from approved snapshot {resolved.snapshot_id}"
-        workbook.save(output_path)
+        _save_snapshot_workbook(workbook, output_path)
     else:
         with output_path.open("w", encoding="utf-8", newline="") as handle:
             writer = csv.DictWriter(handle, fieldnames=fields)

@@ -16,6 +16,7 @@ from typing import Dict, Iterable, List, Mapping, Optional
 
 from canonical_store import canonical_db_path, connect, resolve_snapshot
 from requirement_allocation_policy import requires_hierarchy_parent
+from source_table_requirements import validate_interconnect_memory_map_metadata
 
 
 PRIMARY_CORPUS = Path("artifacts/stage1_requirements/requirements_summary.csv")
@@ -188,7 +189,7 @@ def load_sqlite_snapshot_input(
         rows = connection.execute(
             f"""SELECT crr.revision_id, cr.canonical_requirement_id AS canonical_id,
                        cr.source_req_id, crr.requirement_text AS requirement_statement,
-                       crr.approved_classification, crr.lifecycle_state
+                       crr.approved_classification, crr.lifecycle_state, crr.metadata_json
                 FROM canonical_requirement_revisions crr
                 JOIN canonical_requirements cr
                   ON cr.canonical_requirement_id = crr.canonical_requirement_id
@@ -199,6 +200,31 @@ def load_sqlite_snapshot_input(
         if len(rows) != len(revision_ids):
             raise CorpusResolutionError("Approved snapshot references missing canonical revisions.")
         materialized = [dict(row) for row in rows]
+        for row in materialized:
+            revision_metadata = json.loads(row.pop("metadata_json") or "{}")
+            table_metadata = revision_metadata.get("source_table_metadata")
+            if table_metadata is None:
+                continue
+            validated = validate_interconnect_memory_map_metadata(
+                table_metadata,
+                expected_source_req_id=str(row.get("source_req_id") or ""),
+            )
+            row["source_table_metadata_json"] = json.dumps(validated, sort_keys=True, ensure_ascii=False)
+            row["source"] = str(revision_metadata.get("source") or "")
+            row["source_section_owner"] = str(revision_metadata.get("source_section") or validated["native_title"])
+            row["derivation_kind"] = str(revision_metadata.get("derivation_kind") or validated["kind"])
+            row["evidence_type"] = "explicit"
+            provenance_metadata = [
+                json.loads(item[0] or "{}").get("source_table_metadata")
+                for item in connection.execute(
+                    "SELECT metadata_json FROM requirement_provenance WHERE revision_id = ?",
+                    (row["revision_id"],),
+                ).fetchall()
+            ]
+            if not any(item == validated for item in provenance_metadata):
+                raise CorpusResolutionError(
+                    f"Canonical memory-map provenance metadata is inconsistent for {row['source_req_id']}."
+                )
         source_links = {
             row["canonical_id"]: tuple(
                 item[0] for item in connection.execute(

@@ -7,6 +7,7 @@ import csv
 import argparse
 import json
 import subprocess
+from process_launch import run_background
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -17,7 +18,7 @@ def _run(repo_root: Path, label: str, args: list[str]) -> int:
     cmd = [sys.executable, *args]
     print(f"\n{label}: START")
     print("Command:", " ".join(cmd))
-    rc = subprocess.run(cmd, cwd=repo_root).returncode
+    rc = run_background(cmd, cwd=repo_root).returncode
     if rc != 0:
         print(f"{label}: FAIL (exit={rc})")
         return rc

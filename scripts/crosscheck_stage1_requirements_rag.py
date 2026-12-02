@@ -17,11 +17,19 @@ import html as html_lib
 import json
 import re
 import sqlite3
+import sys
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from repo_paths import portable_repo_path, resolve_repo_path
 from typing import Dict, List, Optional, Tuple
+from source_table_requirements import (
+    INTERCONNECT_MEMORY_MAP_KIND,
+    decode_source_table_metadata,
+    memory_map_requirement_statement,
+    parse_interconnect_memory_map_page,
+    validate_interconnect_memory_map_metadata,
+)
 
 TRAILING_BAD_ENDINGS = {
     "and",
@@ -58,6 +66,7 @@ PARAGRAPH_SOURCE_REF = re.compile(
 )
 DEFAULT_REQ_ID_PATTERN = r"[A-Z][A-Z0-9]*(?:\.\d+)*[A-Z0-9]*"
 REQ_ID_PATTERN = DEFAULT_REQ_ID_PATTERN
+TABLE_REQID_RE = re.compile(rf"(?P<reqid>{DEFAULT_REQ_ID_PATTERN})", re.IGNORECASE)
 SOURCE_REQ_ID_NOTE_RE = re.compile(rf"\bsource_req_id=(?P<reqid>{REQ_ID_PATTERN})\b")
 REQ_ID_INLINE_DEFINITION_RE = re.compile(rf"\b(?P<reqid>{REQ_ID_PATTERN})\s*:\s*")
 REQ_ID_DEFINITION_RE = re.compile(rf"^\s*(?P<reqid>{REQ_ID_PATTERN})\s*:\s*(?P<body>.*)$")
@@ -135,6 +144,7 @@ def _init_requirement_id_rules(repo_root: Path) -> None:
     global TAGGED_SOURCE_MODE
     global TAG_REQUIREMENT_LABEL
     global TAG_TERMINATOR
+    global TABLE_REQID_RE
 
     context = _load_project_context(repo_root)
     rules = context.get("requirement_id_rules")
@@ -155,6 +165,10 @@ def _init_requirement_id_rules(repo_root: Path) -> None:
         TAG_TERMINATOR = str(rules.get("tag_terminator") or "[End]").strip() or "[End]"
 
     _compile_requirement_id_regexes(req_pattern)
+    table_patterns = rules.get("table_req_id_patterns") if isinstance(rules, dict) else None
+    configured_patterns = [str(pattern).strip() for pattern in table_patterns if str(pattern).strip()] if isinstance(table_patterns, list) else []
+    table_pattern = "|".join(f"(?:{pattern})" for pattern in configured_patterns) or req_pattern
+    TABLE_REQID_RE = re.compile(rf"(?<![A-Za-z0-9_])(?P<reqid>{table_pattern})(?![A-Za-z0-9_])", re.IGNORECASE)
 
 
 def _load_image_block_rules(repo_root: Path) -> Dict[str, List[Dict[str, object]]]:
@@ -691,6 +705,43 @@ def _maybe_rebuild_statement(statement: str, source: str, req_id: str, page_to_f
     return _trim_at_next_definition_token(_clean(statement), req_id)
 
 
+def _rag_check_source_table(row: Dict[str, str], repo_root: Path) -> Optional[Tuple[str, str]]:
+    metadata = decode_source_table_metadata(row.get("source_table_metadata_json"))
+    if metadata is None:
+        return None
+    try:
+        validated = validate_interconnect_memory_map_metadata(
+            metadata, expected_source_req_id=row.get("source_req_id") or "",
+        )
+        source_file = str(_load_project_context(repo_root).get("source_spec_path") or "").replace("\\", "/")
+        if validated["source_file"] != source_file:
+            raise ValueError("Source-table metadata does not match the configured primary source.")
+        if row.get("derivation_kind") != INTERCONNECT_MEMORY_MAP_KIND:
+            raise ValueError("Source-table derivation kind does not match its metadata.")
+        root_text = str(repo_root.resolve())
+        if root_text not in sys.path:
+            sys.path.insert(0, root_text)
+        from retrieval.source_context import retrieve_cached_page_evidence
+
+        provenance = validated["provenance"]
+        evidence = retrieve_cached_page_evidence(repo_root, source_file, provenance["source_page"])
+        if evidence["source_sha256"] != provenance["source_revision_sha256"]:
+            raise ValueError("Source-table cached revision does not match its provenance.")
+        parsed = parse_interconnect_memory_map_page(
+            evidence["text"], source_file=source_file,
+            source_revision_sha256=evidence["source_sha256"],
+            page=provenance["source_page"], req_id_pattern=TABLE_REQID_RE,
+        )
+        matches = [item for item in parsed if item["source_req_id"] == validated["source_req_id"]]
+        if matches != [validated]:
+            raise ValueError("Source-table fields or spans do not replay from the cached native row.")
+        if row.get("requirement_statement") != memory_map_requirement_statement(validated):
+            raise ValueError("Source-table requirement differs from the deterministic field template.")
+    except (OSError, ValueError) as exc:
+        return "fail", f"source_table_replay:{exc}"
+    return "ok", "cached_source_table_replay"
+
+
 def _rag_check(conn: sqlite3.Connection, statement: str, source: str) -> Tuple[str, str]:
     ref = _parse_source(source)
     norm_stmt = _norm(statement)
@@ -1085,7 +1136,8 @@ def main() -> int:
                     repaired = _clean(html_stmt)
                     html_overridden = True
 
-            status, reason = _rag_check(conn, repaired, row.get("source", ""))
+            table_result = _rag_check_source_table(row, repo_root)
+            status, reason = table_result or _rag_check(conn, repaired, row.get("source", ""))
 
             derivation_kind = (row.get("derivation_kind") or "").strip().lower()
             if derivation_kind in {"reset_table_connection", "clock_table_connection_frequency", "interrupt_table_connection"}:
@@ -1096,7 +1148,7 @@ def main() -> int:
                 status = "fail"
                 reason = "contains_next_req_token"
 
-            if status == "fail":
+            if status == "fail" and table_result is None:
                 # Keep original when repaired does not validate but original does.
                 old_status, old_reason = _rag_check(conn, old, row.get("source", ""))
                 if (not html_overridden) and old_status in {"ok", "warn"} and not _contains_new_definition_token(old, req_id):

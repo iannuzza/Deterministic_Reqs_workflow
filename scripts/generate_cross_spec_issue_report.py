@@ -9,6 +9,7 @@ import json
 import re
 import shutil
 import subprocess
+from process_launch import run_background
 import sys
 from collections import Counter
 from dataclasses import asdict
@@ -128,7 +129,8 @@ def observe_ipos_block_publication(repo_root, domain, block, snapshot_id, run_st
         return {"publication_status": "NOT_REGENERATED_IN_THIS_RUN"}
     command = [sys.executable, "-B", str(repo_root / "scripts/validate_ipos_gate.py"),
                "--kind", domain, "--snapshot-id", snapshot_id, "--block", block]
-    result = subprocess.run(command, cwd=repo_root, capture_output=True, text=True, check=False)
+    result = run_background(command, cwd=repo_root, capture_output=True, text=True, check=False,
+                           )
     state = {"publication_status": "FAIL_EXISTING_BLOCK_GATE" if result.returncode else "PASS",
              "validation_command": command, "validation_exit_code": result.returncode,
              "validation_output": result.stdout + result.stderr,
@@ -893,7 +895,9 @@ def current_ipos_blocker_evidence(repo_root, snapshot_id, run_context=None):
                     domain=domain, materialized=True,
                     provenance=("approved snapshot", "artifacts/stage2_mirco_arc/block_inventory.csv"),
                     candidate_requirement_rows=candidates,
-                    descriptive_source_records=contract.descriptive_context(repo_root, block=name, domain=domain))
+                    descriptive_source_records=contract.descriptive_context(repo_root, block=name, domain=domain),
+                    shared_context_records=contract.shared_descriptive_context(
+                        repo_root, document="IPOS", block=name, domain=domain))
                 functional = apply_descriptive_omissions(repo_root, snapshot_id=snapshot_id, functional_input=functional)
                 binding = validate_materialization_chain(materialization, "IPOS",
                     build_ipos_normalized_records(functional), markdown, docx)
@@ -1249,8 +1253,9 @@ def export_review_document(output, markdown, *, docx_suffix=""):
     path = output.with_suffix(".md")
     docx = output.with_name(output.stem + docx_suffix + ".docx")
     path.write_text(markdown, encoding="utf-8")
-    subprocess.run([pandoc, str(path), "--from=gfm", "--to=docx", "--standalone", "--toc", "--toc-depth=2",
-                    "--metadata=lang:en-US", "--output", str(docx)], check=True)
+    run_background([pandoc, str(path), "--from=gfm", "--to=docx", "--standalone", "--toc", "--toc-depth=2",
+                    "--metadata=lang:en-US", "--output", str(docx)], check=True,
+                   )
     return path, docx
 
 

@@ -13,6 +13,7 @@ from category_transition_rules import can_merge, validate_category
 from impact_analysis import analyze_merge
 from workflow_states import transition
 from supplementary_source_integrity import validate_ingestion_batch
+from source_table_requirements import decode_source_table_metadata, validate_interconnect_memory_map_metadata
 
 
 _APPROVED = {"approved"}
@@ -43,7 +44,7 @@ def _ensure_project(connection, project_id: str) -> None:
 def _validate_registered_batch(connection, staging_batch_id: str, ingestion_dir: Path) -> None:
     normalized = validate_ingestion_batch(ingestion_dir)
     registered = connection.execute(
-        "SELECT staged_id, source_req_id, requirement_text, source_page, source_chunk_id FROM staged_requirements WHERE staging_batch_id = ?",
+        "SELECT staged_id, source_req_id, requirement_text, source_page, source_section, source_chunk_id, auxiliary_json FROM staged_requirements WHERE staging_batch_id = ?",
         (staging_batch_id,),
     ).fetchall()
     if {row["staged_id"] for row in registered} != {row["staged_id"] for row in normalized}:
@@ -52,9 +53,78 @@ def _validate_registered_batch(connection, staging_batch_id: str, ingestion_dir:
     for row in registered:
         expected = normalized_by_id[row["staged_id"]]
         for stored_field, source_field in (("source_req_id", "source_req_id"), ("requirement_text", "requirement_statement"),
-                                           ("source_page", "source_page"), ("source_chunk_id", "source_chunk_id")):
+                                           ("source_page", "source_page"), ("source_section", "source_section"),
+                                           ("source_chunk_id", "source_chunk_id")):
             if str(row[stored_field] or "").strip() != expected.get(source_field, "").strip():
                 raise ValueError("Registered supplementary body mismatch; use a new reviewed batch: " + row["staged_id"])
+        stored_auxiliary = json.loads(row["auxiliary_json"] or "{}")
+        expected_metadata = decode_source_table_metadata(expected.get("source_table_metadata_json"))
+        if stored_auxiliary.get("source_table_metadata") != expected_metadata:
+            raise ValueError("Registered supplementary source table metadata mismatch; use a new reviewed batch: " + row["staged_id"])
+
+
+def _auxiliary_payload(
+    connection,
+    project_id: str,
+    metadata: Mapping[str, object],
+    staged_id: str,
+    review: Mapping[str, str],
+    category: str,
+    source_name: str,
+    source_revision: str,
+    source_row: Mapping[str, str],
+) -> dict[str, object]:
+    payload: dict[str, object] = {
+        "category": category,
+        "source_spec": source_name,
+        "source_revision": source_revision,
+        "source": str(source_row.get("source") or ""),
+        "source_section": str(source_row.get("source_section") or ""),
+        "derivation_kind": str(source_row.get("derivation_kind") or ""),
+    }
+    table_metadata = decode_source_table_metadata(source_row.get("source_table_metadata_json"))
+    if table_metadata and table_metadata.get("kind") == "top_level_interconnect_memory_map":
+        payload["source_table_metadata"] = validate_interconnect_memory_map_metadata(
+            table_metadata,
+            expected_source_req_id=str(source_row.get("source_req_id") or ""),
+        )
+    if metadata.get("ingestion_mode") != "graphical_evidence":
+        return payload
+    target_id = str(review.get("matched_canonical_id") or "").strip()
+    if category == "refines" and not target_id:
+        raise ValueError("A graphical proposed revision requires an explicit canonical target.")
+    if target_id:
+        if category != "refines":
+            raise ValueError("A graphical canonical target is valid only for a proposed revision.")
+        target = connection.execute(
+            "SELECT canonical_requirement_id FROM canonical_requirements "
+            "WHERE project_id = ? AND canonical_requirement_id = ?",
+            (project_id, target_id),
+        ).fetchone()
+        if target is None:
+            raise ValueError("Graphical proposed revision references an unknown canonical requirement.")
+    payload.update({
+        "figure_candidate_id": staged_id,
+        "source_pdf_sha256": str(metadata.get("source_pdf_sha256") or ""),
+        "evidence_sha256": str(review.get("evidence_sha256") or ""),
+        "canonical_target_id": target_id,
+        "figure_scope_level": str(review.get("figure_scope_level") or ""),
+        "figure_scope_node": str(review.get("figure_scope_node") or ""),
+        "figure_scope_path": str(review.get("figure_scope_path") or ""),
+        "requirement_scope_level": str(review.get("requirement_scope_level") or ""),
+        "requirement_scope_node": str(review.get("requirement_scope_node") or ""),
+        "requirement_scope_path": str(review.get("requirement_scope_path") or ""),
+        "mapping_target_node": str(review.get("mapping_target_node") or ""),
+        "mapping_target_path": str(review.get("mapping_target_path") or ""),
+        "mapping_rationale": str(review.get("mapping_rationale") or ""),
+        "translation_reviewer": str(review.get("translation_reviewer") or ""),
+        "translation_reviewed_at": str(review.get("translation_reviewed_at") or ""),
+        "translation_approval_fingerprint": str(review.get("translation_approval_fingerprint") or ""),
+        "mapping_reviewer": str(review.get("mapping_reviewer") or ""),
+        "mapping_reviewed_at": str(review.get("mapping_reviewed_at") or ""),
+        "mapping_approval_fingerprint": str(review.get("mapping_approval_fingerprint") or ""),
+    })
+    return payload
 
 
 def register_staged_ingestion(repo_root: Path, ingestion_dir: Path) -> str:
@@ -63,6 +133,7 @@ def register_staged_ingestion(repo_root: Path, ingestion_dir: Path) -> str:
     metadata = json.loads(metadata_path.read_text(encoding="utf-8")) if metadata_path.exists() else {}
     review_path = ingestion_dir / "comparison_results.csv"
     staged_rows = validate_ingestion_batch(ingestion_dir)
+    source_rows_by_id = {row["staged_id"]: row for row in staged_rows}
     review_rows = {row.get("staged_id", ""): row for row in _read_csv(review_path)} if review_path.exists() else {}
     source_name = str(metadata.get("source_spec") or ingestion_dir.name)
     source_revision = str(metadata.get("source_revision") or "")
@@ -97,6 +168,10 @@ def register_staged_ingestion(repo_root: Path, ingestion_dir: Path) -> str:
                         category = "conflict"
                 validate_category(category)
                 proposed = str(review.get("classification") or "unknown")
+                auxiliary = _auxiliary_payload(
+                    connection, project_id, metadata, staged_id, review,
+                    category, source_name, source_revision, source_rows_by_id[staged_id],
+                )
                 connection.execute(
                     """UPDATE staged_requirements
                           SET proposed_classification = ?, review_decision = ?, review_comment = ?,
@@ -106,7 +181,7 @@ def register_staged_ingestion(repo_root: Path, ingestion_dir: Path) -> str:
                         proposed,
                         review.get("review_decision") or "pending",
                         review.get("reviewer_notes") or "",
-                        json.dumps({"category": category, "source_spec": source_name, "source_revision": source_revision}, sort_keys=True),
+                        json.dumps(auxiliary, sort_keys=True),
                         staged_id,
                         staging_batch_id,
                     ),
@@ -158,14 +233,28 @@ def register_staged_ingestion(repo_root: Path, ingestion_dir: Path) -> str:
                 category = "conflict"
             validate_category(category)
             proposed = str(review.get("classification") or row.get("proposed_classification") or row.get("classification") or "unknown")
+            auxiliary = _auxiliary_payload(
+                connection, project_id, metadata, staged_id, review,
+                category, source_name, source_revision, row,
+            )
+            table_metadata = auxiliary.get("source_table_metadata")
+            fingerprint_payload = {"source_req_id": row.get("source_req_id"), "text": requirement_text}
+            if table_metadata:
+                fingerprint_payload.update({
+                    "source_page": row.get("source_page") or row.get("source_page_no"),
+                    "source_section": row.get("source_section"),
+                    "source_chunk_id": row.get("source_chunk_id"),
+                    "source_table_metadata": table_metadata,
+                })
+            staged_fingerprint = fingerprint(fingerprint_payload)
             connection.execute(
                 """INSERT OR REPLACE INTO staged_requirements(
                     staged_id, staging_batch_id, source_revision_id, source_req_id, requirement_text,
-                    source_page, source_chunk_id, proposed_classification, classification_reason,
+                    source_page, source_section, source_chunk_id, proposed_classification, classification_reason,
                     classification_method, classification_confidence, review_comment, lifecycle_state,
                     review_decision, content_fingerprint, auxiliary_json)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'staged', ?, ?, ?)""",
-                (staged_id, staging_batch_id, source_revision_id, row.get("source_req_id") or None, requirement_text, row.get("source_page") or row.get("source_page_no") or None, row.get("source_chunk_id") or None, proposed, review.get("match_reason") or "", "legacy_deterministic_review", float(row.get("classification_confidence") or 0) or None, review.get("reviewer_notes") or "", "approval_required" if category == "conflict" else review.get("review_decision") or "pending", fingerprint({"source_req_id": row.get("source_req_id"), "text": requirement_text}), json.dumps({"category": category, "source_spec": source_name, "source_revision": source_revision}, sort_keys=True)),
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'staged', ?, ?, ?)""",
+                (staged_id, staging_batch_id, source_revision_id, row.get("source_req_id") or None, requirement_text, row.get("source_page") or row.get("source_page_no") or None, row.get("source_section") or None, row.get("source_chunk_id") or None, proposed, review.get("match_reason") or "", "legacy_deterministic_review", float(row.get("classification_confidence") or 0) or None, review.get("reviewer_notes") or "", "approval_required" if category == "conflict" else review.get("review_decision") or "pending", staged_fingerprint, json.dumps(auxiliary, sort_keys=True)),
             )
             connection.commit()
             for target in ("ingested", "parsed", "classified", "under_review"):
@@ -227,8 +316,22 @@ def merge_staging_batch(repo_root: Path, *, project_id: str, staging_batch_id: s
         merged_ids: list[str] = []
         for row in staged:
             review_decision = str(row["review_decision"] or "pending")
-            category = json.loads(row["auxiliary_json"] or "{}").get("category") or row["proposed_classification"] or "new"
-            existing = connection.execute("SELECT * FROM canonical_requirements WHERE project_id = ? AND source_req_id = ?", (project_id, row["source_req_id"])).fetchall() if row["source_req_id"] else []
+            auxiliary = json.loads(row["auxiliary_json"] or "{}")
+            revision_metadata_json = json.dumps(auxiliary, sort_keys=True)
+            category = auxiliary.get("category") or row["proposed_classification"] or "new"
+            target_id = str(auxiliary.get("canonical_target_id") or "")
+            if row["source_req_id"]:
+                existing = connection.execute(
+                    "SELECT * FROM canonical_requirements WHERE project_id = ? AND source_req_id = ?",
+                    (project_id, row["source_req_id"]),
+                ).fetchall()
+            elif target_id:
+                existing = connection.execute(
+                    "SELECT * FROM canonical_requirements WHERE project_id = ? AND canonical_requirement_id = ?",
+                    (project_id, target_id),
+                ).fetchall()
+            else:
+                existing = []
             replaces_mapping = bool(existing and connection.execute("SELECT 1 FROM architecture_mappings WHERE canonical_requirement_id = ? AND lifecycle_state = 'approved' LIMIT 1", (existing[0]["canonical_requirement_id"],)).fetchone())
             decision = can_merge(category, review_decision=review_decision, replaces_approved_mapping=replaces_mapping)
             if category == "conflict" and row["staged_id"] not in set(conflict_winner_ids):
@@ -243,7 +346,18 @@ def merge_staging_batch(repo_root: Path, *, project_id: str, staging_batch_id: s
                 else:
                     next_number = connection.execute("SELECT COALESCE(MAX(revision_number), 0) + 1 FROM canonical_requirement_revisions WHERE canonical_requirement_id = ?", (canonical_id,)).fetchone()[0]
                     revision_id = f"{canonical_id}:r{next_number}"
-                    connection.execute("INSERT INTO canonical_requirement_revisions(revision_id, canonical_requirement_id, revision_number, requirement_text, content_fingerprint, proposed_classification, approved_classification, classification_reason, classification_method, classification_confidence, review_comment, lifecycle_state, created_at, supersedes_revision_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'approved', ?, ?)", (revision_id, canonical_id, next_number, row["requirement_text"], row["content_fingerprint"], row["proposed_classification"], row["approved_classification"] or row["proposed_classification"], row["classification_reason"], row["classification_method"], row["classification_confidence"], row["review_comment"], utc_now(), existing[0]["current_revision_id"]))
+                    connection.execute(
+                        """INSERT INTO canonical_requirement_revisions(
+                            revision_id, canonical_requirement_id, revision_number, requirement_text,
+                            content_fingerprint, proposed_classification, approved_classification,
+                            classification_reason, classification_method, classification_confidence,
+                            review_comment, lifecycle_state, created_at, supersedes_revision_id, metadata_json)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'approved', ?, ?, ?)""",
+                        (revision_id, canonical_id, next_number, row["requirement_text"], row["content_fingerprint"],
+                         row["proposed_classification"], row["approved_classification"] or row["proposed_classification"],
+                         row["classification_reason"], row["classification_method"], row["classification_confidence"],
+                         row["review_comment"], utc_now(), existing[0]["current_revision_id"], revision_metadata_json),
+                    )
                     connection.execute("UPDATE canonical_requirements SET current_revision_id = ?, updated_at = ?, workflow_state = 'S2D_NON_DESTRUCTIVE_MERGE' WHERE canonical_requirement_id = ?", (revision_id, utc_now(), canonical_id))
                     connection.execute("UPDATE architecture_mappings SET lifecycle_state = 'impacted' WHERE canonical_requirement_id = ? AND lifecycle_state = 'approved'", (canonical_id,))
                     connection.execute("UPDATE snapshots SET status = 'impacted', impacted_at = ? WHERE project_id = ? AND status = 'approved'", (utc_now(), project_id))
@@ -251,9 +365,27 @@ def merge_staging_batch(repo_root: Path, *, project_id: str, staging_batch_id: s
                 canonical_id = "can-" + fingerprint({"project_id": project_id, "source_req_id": row["source_req_id"], "text": row["requirement_text"]})[:24]
                 revision_id = canonical_id + ":r1"
                 connection.execute("INSERT INTO canonical_requirements(canonical_requirement_id, project_id, source_req_id, current_revision_id, lifecycle_state, workflow_state, created_at, updated_at) VALUES (?, ?, ?, ?, 'approved', 'S2D_NON_DESTRUCTIVE_MERGE', ?, ?)", (canonical_id, project_id, row["source_req_id"], revision_id, utc_now(), utc_now()))
-                connection.execute("INSERT INTO canonical_requirement_revisions(revision_id, canonical_requirement_id, revision_number, requirement_text, content_fingerprint, proposed_classification, approved_classification, classification_reason, classification_method, classification_confidence, review_comment, created_at) VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?)", (revision_id, canonical_id, row["requirement_text"], row["content_fingerprint"], row["proposed_classification"], row["approved_classification"] or row["proposed_classification"], row["classification_reason"], row["classification_method"], row["classification_confidence"], row["review_comment"], utc_now()))
+                connection.execute(
+                    """INSERT INTO canonical_requirement_revisions(
+                        revision_id, canonical_requirement_id, revision_number, requirement_text,
+                        content_fingerprint, proposed_classification, approved_classification,
+                        classification_reason, classification_method, classification_confidence,
+                        review_comment, created_at, metadata_json)
+                        VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (revision_id, canonical_id, row["requirement_text"], row["content_fingerprint"],
+                     row["proposed_classification"], row["approved_classification"] or row["proposed_classification"],
+                     row["classification_reason"], row["classification_method"], row["classification_confidence"],
+                     row["review_comment"], utc_now(), revision_metadata_json),
+                )
             source_revision = connection.execute("SELECT source_spec_id, source_revision_id FROM staged_requirements JOIN source_revisions USING(source_revision_id) WHERE staged_id = ?", (row["staged_id"],)).fetchone()
-            connection.execute("INSERT OR IGNORE INTO requirement_provenance(revision_id, source_spec_id, source_revision_id, staged_id, source_req_id, source_page, source_chunk_id) VALUES (?, ?, ?, ?, ?, ?, ?)", (revision_id, source_revision[0], source_revision[1], row["staged_id"], row["source_req_id"], row["source_page"], row["source_chunk_id"]))
+            connection.execute(
+                """INSERT OR IGNORE INTO requirement_provenance(
+                    revision_id, source_spec_id, source_revision_id, staged_id, source_req_id,
+                    source_page, source_section, source_chunk_id, metadata_json)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (revision_id, source_revision[0], source_revision[1], row["staged_id"], row["source_req_id"],
+                 row["source_page"], row["source_section"], row["source_chunk_id"], revision_metadata_json),
+            )
             merged_ids.append(canonical_id)
         connection.execute("UPDATE merge_operations SET completed_at = ?, result_fingerprint = ? WHERE merge_operation_id = ?", (utc_now(), fingerprint(merged_ids), merge_id))
         record_audit(connection, project_id=project_id, event_type="canonical_merge_completed", entity_type="merge_operation", entity_id=merge_id, actor=approved_by, payload={"staging_batch_id": staging_batch_id, "canonical_requirement_ids": merged_ids, "impact_analysis_id": impact.impact_analysis_id})

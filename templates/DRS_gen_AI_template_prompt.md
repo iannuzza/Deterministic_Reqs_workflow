@@ -15,6 +15,7 @@ and contract version are recorded separately from snapshot identity. This pilot 
 version: 1
 document_type: DRS
 mandatory_rules: [structure, conventions, navigation, table_preservation, technical_prose, evidence_fidelity, artifact_fidelity]
+table_preservation_policy: snapshot_bound_source_tables_v2
 sections: ["1. Introduction", "2. Definitions and terminology", "3. Top Level Overview", "4. Digital requirements", "5. Validation and qualification requirements", "6. Requirement identification and traceability", "7. Interfaces and mixed-signal interactions", "8. Assumptions", "9. Top-level integration requirements", "10. Missing Inputs"]
 navigation: ["0. Document Navigation", "0.1 Table of contents", "0.2 Internal index for paragraphs and pages", "0.3 Document control", "Table 1. Version history", "Table 2. Reference documents", "Table 6. Category convention", "0.4 Table of tables"]
 conventions: {
@@ -28,6 +29,17 @@ categories: [
 {name: Requirement, definition: "This category denotes a requirement that has to be implemented and verified. Accordingly, it is necessary to establish traces from the different requirement levels to the test cases for this category."}
 ]}
 writing: evidence_bounded_technical_prose_v1
+descriptive_synthesis:
+  version: 1
+  abstraction: digital_integration
+  obligations: [semantic_fidelity, section_roles, supported_function_coverage, essential_qualifications, nonduplication, bounded_synthesis]
+  sections:
+    "3": {roles: [purpose, interaction, boundaries, context], required: true}
+    "3.1": {roles: [main_functions, behavior, interaction], required: true}
+  detail_roles: [configuration, procedure, implementation]
+  literal_policy: preserve_authorized_use_without_synthesis_credit
+  gap_policy: existing_descriptive_residuals
+  context_placement: supported_local_function_v1
 ```
 
 The YAML definitions are literal output content, not classification or requirement-generation rules.
@@ -93,6 +105,7 @@ supporting inputs explicitly; continue only where the existing snapshot-bound ga
 9. Page formatting parity (template-aligned):
 - Mirror the same document-control presentation style used by the template for navigation and control tables.
 - Keep heading hierarchy, section titling style, and table caption/number style consistent across the document.
+- Leave a blank line before every subsection heading in Markdown and equivalent space before it in DOCX.
 - Use consistent table column naming and ordering conventions for similar table types.
 10. Conventions and existing ID convention table:
 - Render exactly one `2.1 Conventions` paragraph under `2. Definitions and terminology`, using the four literal YAML definitions in their declared order.
@@ -101,6 +114,8 @@ supporting inputs explicitly; continue only where the existing snapshot-bound ga
 11. Connection Matrix requirements:
 - When a source artifact contains a `Source`-row/`Destination`-column connection matrix, inspect each populated cross-cell.
 - Use the exact source-row and destination-column labels from the matrix; do not invent, alias, normalize, or substitute block names.
+- Publish the XBAR/interconnect matrix inside the numbered `Buses and interconnects` subsection of 3.1, after its known bus behavior and supporting interface context, not only in a detached source-context appendix or as a source/destination pair list.
+- Preserve the source matrix axes, endpoint order, populated cells and empty cells from snapshot-bound source evidence. Do not alphabetically reorder endpoints. Render exact approved connection requirement IDs in their original cross-cells; never infer additional connections. If the frozen rows do not establish original source order or geometry, report that limitation rather than claiming source-format fidelity.
 - Apply the General Rules DRS matrix rendering and traceability rules. Preserve exact source/destination labels and the approved upstream reference; do not introduce raw source IDs as DRS Covers values or remap approved allocations.
 
 12. Evidence-bounded technical prose (`evidence_bounded_technical_prose_v1`):
@@ -111,6 +126,12 @@ supporting inputs explicitly; continue only where the existing snapshot-bound ga
 - Emit one 3.1 purpose paragraph per approved concrete digital block, without duplicating it across topic summaries. Preserve exact provenance in existing descriptive audits and complete owner-scoped I/O tables.
 - For arbitration/control/shared resources, synthesize resource responsibility, access and integration behavior only where supported. For clock/reset/power, retain every supported route, frequency, gating status and reset output in tables. Mark unsupported facets precisely without inventing a policy.
 - Reusable code, guidance and tests must not contain project-specific block names, aliases or capability catalogues. Snapshot content and admitted structural evidence provide project values.
+
+12.1. Numbered integration topics and figure placement:
+- After the main block-function list in 3.1, render each emitted integration topic as a sequential numbered subsection `3.1.1`, `3.1.2`, and so on. This includes buses/interconnects, power/clock, shared-resource and low-power topics where supported. Generate the same headings and links in Markdown, DOCX, TOC and navigation indexes; preserve existing block-function meaning and authored requirements.
+- Publish each original figure and caption at its explicitly approved document/role/owner/paragraph destination, not in an unrelated collected group. Caption wording, filename, proximity and keyword similarity do not authorize a new placement.
+- A broad context-only mapping does not establish a more specific functional paragraph. Report unresolved placements for explicit destination review and a new normal freeze when needed; never rewrite saved approved/rejected rows or an immutable snapshot. Keep original assets, captions, identities and links intact while placement remains unresolved.
+- These DRS rules and their executable owners/tests are project-agnostic: no project names, block-specific branches, hard-coded figure numbers, source IDs or project-specific paths.
 
 13. Preservation and validation:
 - Preserve every existing table, including contents, columns, source attribution and owner/section association. The internal navigation table may gain entries; existing entries must remain. Capture a pre-pilot Markdown/DOCX table baseline explicitly and never refresh it silently during generation.
@@ -209,6 +230,23 @@ Describe approved concrete digital block purposes and distinct integration theme
 power/clock islands, buses/interconnects, arbitration/control/shared resources,
 digital processing, power-domain architecture, sequencing and low-power responsibility.
 Use admitted inventory functions and integration evidence; retain supporting tables and audits.
+When an inventory Function cannot establish a supported purpose, complete
+applicable approved descriptions or same-owner approved DRS requirements may
+supply that descriptive purpose. Under `supported_local_function_v1`, an exact
+DRS-authorized context excerpt may supply its explicitly named local functional
+meaning in 3.1; general subsystem context remains in 3. This presentation
+placement does not change source records, technical ownership, requirements or
+snapshot permissions and never admits another document's sources or literal-only
+uses. Preserve every condition, modality, alternative and source span. Record
+the unusable inventory Function and the fallback contributors separately.
+Connections, wake-up events, memory sizes and actor mentions alone do not
+establish a processing function. Do not copy source fragments to fill a heading.
+
+The section 3 overview may add one concise paragraph combining the digital
+domain's supported architecture-level responsibilities from the approved function
+mapping. Explain their complementary scope, not an inferred execution chain;
+do not repeat block purposes, append source passages or impose a fixed function
+list. Keep the existing overview, inventory and section 3.1 unchanged.
 
 ### 4. Digital requirements
 
@@ -218,6 +256,11 @@ List the project-dependent digital block names from the current architecture-ana
 #### 4.2 Arbitration, control, and shared resources
 Explain approved shared-resource responsibilities, integration control, mode coordination,
 reset/boot and power transitions. Keep private state machines in IPOS.
+State arbitration policies only when explicitly supported by applicable approved
+evidence. If the common bus/shared-resource policy is not established, retain this
+non-normative technical note in 4.2: `NOTE: Arbitration policy needs clarification`.
+Account for it in the existing technical-policy-gap audit; the note neither defines
+a policy nor resolves the source gap, creates a requirement or blocks generation.
 
 #### 4.3 Register and configuration requirements
 Explain system-visible register/configuration contracts, parameter dependencies, defaults,

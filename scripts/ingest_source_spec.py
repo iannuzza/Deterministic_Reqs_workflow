@@ -10,6 +10,7 @@ import json
 import re
 import shutil
 import subprocess
+from process_launch import run_background
 import sys
 from collections import Counter
 from datetime import datetime, timezone
@@ -20,7 +21,10 @@ from openpyxl import Workbook, load_workbook
 from openpyxl.worksheet.datavalidation import DataValidation
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
-from pypdf import PdfReader
+if str(Path(__file__).resolve().parents[1]) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from mapping_review_sync import apply_review_color_rules
+from retrieval.source_evidence import read_source_page_texts
 
 from merge_engine import merge_staging_batch, register_staged_ingestion
 from supplementary_source_integrity import (
@@ -40,6 +44,23 @@ REVIEW_FIELDS = [
     "source_page", "source_chunk_id", "req_class", "classification", "matched_canonical_id", "match_reason",
     "recommended_action", "review_decision", "reviewer_notes",
 ]
+SOURCE_REVIEW_EDITABLE_FIELDS = (
+    "req_class", "classification", "matched_canonical_id", "match_reason",
+    "recommended_action", "review_decision", "reviewer_notes",
+)
+
+
+def apply_source_review_colors(worksheet) -> None:
+    headers = [str(cell.value or "").strip() for cell in worksheet[1]]
+    if "review_decision" not in headers:
+        return
+    decision_column = get_column_letter(headers.index("review_decision") + 1)
+    apply_review_color_rules(
+        worksheet,
+        SOURCE_REVIEW_EDITABLE_FIELDS,
+        f'EXACT(${decision_column}2,"approved")',
+        pending_color="FCE4D6",
+    )
 
 
 def _now() -> str:
@@ -145,6 +166,7 @@ def _write_workbook(csv_path: Path) -> None:
             worksheet.cell(row=row_index, column=decision_column).fill = (
                 approved_fill if decision == "approved" else pending_fill
             )
+        apply_source_review_colors(worksheet)
     for column in worksheet.columns:
         worksheet.column_dimensions[get_column_letter(column[0].column)].width = min(max(len(str(cell.value or "")) for cell in column) + 2, 60)
     workbook.save(csv_path.with_suffix(".xlsx"))
@@ -209,6 +231,7 @@ def _sync_saved_review_workbook(ingestion_dir: Path) -> Path:
                 worksheet.cell(row=row_index, column=decision_column).fill = (
                     approved_fill if row["review_decision"].casefold() == "approved" else pending_fill
                 )
+            apply_source_review_colors(worksheet)
         with review_path.open("r", encoding="utf-8-sig", newline="") as handle:
             current_rows = [
                 {key: (value or "").strip() for key, value in row.items()}
@@ -251,7 +274,9 @@ def stage_source(repo_root: Path, source: Path, revision: str, revision_date: st
     previous_reviews = {}
     if previous_batch:
         previous_reviews = {row.get("source_req_id", ""): row for row in _read_csv(previous_batch / "comparison_results.csv")}
-    texts = [(page.extract_text() or "").strip() for page in PdfReader(str(source)).pages]
+    texts = [text.strip() for text in read_source_page_texts(repo_root, source)]
+    from build_rag_index import index_source_pages
+    index_source_pages(repo_root, str(source), texts, source_kind="supplementary", authored_revision=revision)
     tag_pattern = discover_tag_pattern(texts)
     ingestion_id = f"{_slug(source.stem)}_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
     output = repo_root / "artifacts" / "source_ingestion" / ingestion_id
@@ -391,7 +416,7 @@ def merge_source(repo_root: Path, ingestion_dir: Path, conflict_winner_ids: tupl
     primary_index = repo_root / "artifacts" / "stage1_requirements" / "ocr_extracts" / "index.csv"
     _write_csv(combined_index, ["source_file", "page", "text_file", "status"], [*_read_csv(primary_index), *_read_csv(ingestion_dir / "ocr_index.csv")])
     command = [sys.executable, str(repo_root / "scripts" / "build_rag_index.py"), "--source-index", str(combined_index), "--db-path", str(repo_root / context["rag_db_path"]), "--manifest", str(repo_root / context["rag_manifest_path"])]
-    subprocess.run(command, cwd=repo_root, check=True)
+    run_background(command, cwd=repo_root, check=True)
     manifest = {"merged_at": _now(), "ingestion_dir": str(ingestion_dir), "approved_count": len(additions), "corpus": str(corpus), "combined_index": str(combined_index), "canonical_merge": canonical_result}
     (ingestion_dir / "merge_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(manifest, indent=2))

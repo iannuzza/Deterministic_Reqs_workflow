@@ -16,6 +16,7 @@ import json
 import re
 import shutil
 import subprocess
+from process_launch import run_background
 import sys
 import tempfile
 import traceback
@@ -25,13 +26,14 @@ from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Dict, List, Mapping, Optional, Set, Tuple
 
 from workflow_routing import (
     apply_docx_authored_requirement_formatting,
     apply_docx_common_spec_formatting,
     GENERATED_SPEC_VERSION,
     csv_cell_text,
+    normalize_spec_list_markers,
     normalize_authored_requirement_blocks,
     organize_descriptive_topics,
     DESCRIPTIVE_DIGITAL_TOPIC_SPECS,
@@ -47,6 +49,9 @@ from workflow_routing import (
     document_version_history_markdown,
     apply_shared_spec_markdown_formatting,
     compose_technical_block_purpose,
+    shared_document_descriptive_contributions,
+    write_shared_descriptive_audit,
+    validate_shared_descriptive_artifacts,
     project_architecture_interactions,
     project_architecture_interfaces,
     summarize_architecture_interactions,
@@ -54,17 +59,20 @@ from workflow_routing import (
     compose_drs_interaction_summary,
     compose_drs_clock_summary,
     compose_drs_role_summary,
+    bounded_functional_summary,
+    functional_summary_findings,
+    descriptive_writing_quality,
+    write_descriptive_writing_quality,
     drs_section_prose_findings,
     IPOS_CONNECTION_TABLES,
     render_connection_table_sections,
 )
 from approved_snapshot_resolver import resolve_complete_authoritative_input
 from requirement_corpus import load_sqlite_snapshot_input
-from traceability_rules import is_direct_upstream_source_id
 from allocation_ledger import refresh_ledger
 from spec_document_contract import (
-    DRS_TEMPLATE, load_drs_contract, drs_conventions_markdown,
-    arrange_drs_contract_lines, validate_drs_document_contract, drs_contract_metadata,
+    DRS_TEMPLATE, DRS_SOURCE_CONVENTION_ROWS, load_drs_contract, drs_conventions_markdown,
+    arrange_drs_contract_lines, validate_drs_document_contract, drs_contract_metadata, drs_xbar_rows,
 )
 from validate_downstream_coherence import (
     canonical_human_label,
@@ -76,11 +84,17 @@ from low_power_descriptive import (
     assemble_low_power_descriptive,
     is_drs_top_level_record,
     power_domain_records_from_ocr,
-    read_selected_low_power_audit,
     render_low_power_topics,
     write_low_power_audit,
 )
 from stage1_descriptive_evidence import extract_stage1_descriptive_evidence
+from source_table_requirements import (
+    decode_source_table_metadata,
+    is_interconnect_memory_map_metadata,
+    memory_map_table_identity,
+    render_interconnect_memory_map_table,
+    validate_interconnect_memory_map_metadata,
+)
 
 
 REQUIRED_INPUTS = [
@@ -93,7 +107,6 @@ REQUIRED_INPUTS = [
     "artifacts/stage2_mirco_arc/interface_catalog.csv",
     "artifacts/stage2_mirco_arc/interaction_matrix.csv",
     "artifacts/stage2_mirco_arc/architecture_crosscheck_report.md",
-    "artifacts/stage3_srs/srs_traceability_matrix.csv",
 ]
 
 DOCX_REFERENCE_TEMPLATE = "templates/MPT_IPOS_template.docx"
@@ -293,6 +306,7 @@ class Requirement:
     derivation_kind: str = ""
     evidence_type: str = ""
     notes: str = ""
+    source_table_metadata: Optional[Dict[str, object]] = None
 
 
 @dataclass
@@ -425,6 +439,8 @@ def _excluded_source_req_ids(summary_csv: Path) -> Set[str]:
 
 
 def _is_non_normative_table_row(row: Dict[str, str], statement: str) -> bool:
+    if is_interconnect_memory_map_metadata(row.get("source_table_metadata_json")):
+        return False
     raw_statement = row.get("requirement_statement", "")
     evidence = " ".join(row.get(field, "") for field in ("source", "notes", "derivation_kind", "evidence_type"))
     has_normative_marker = bool(
@@ -511,6 +527,14 @@ def _read_requirements(summary_csv: Path, input_rows: Optional[tuple[Dict[str, s
         statement = _enforce_normative(row.get("requirement_statement", ""))
         if _is_introductory_source_row(row) or _is_non_normative_table_row(row, statement):
             continue
+        source_table_metadata = decode_source_table_metadata(row.get("source_table_metadata_json"))
+        if source_table_metadata and source_table_metadata.get("kind") == "top_level_interconnect_memory_map":
+            source_table_metadata = validate_interconnect_memory_map_metadata(
+                source_table_metadata,
+                expected_source_req_id=req_id,
+            )
+        else:
+            source_table_metadata = None
         requirements.append(
             Requirement(
                 source_req_id=req_id,
@@ -523,6 +547,7 @@ def _read_requirements(summary_csv: Path, input_rows: Optional[tuple[Dict[str, s
                 derivation_kind=row.get("derivation_kind", ""),
                 evidence_type=row.get("evidence_type", ""),
                 notes=row.get("notes", ""),
+                source_table_metadata=source_table_metadata,
             )
         )
     return requirements
@@ -541,46 +566,6 @@ def _read_req_to_block(path: Path) -> Dict[str, str]:
             if req_id:
                 mapping[req_id] = blocks or "Unassigned"
     return mapping
-
-
-def _read_srs_upstream_map(path: Path) -> Dict[str, str]:
-    mapping: Dict[str, str] = {}
-    if not path.exists():
-        return mapping
-    with path.open("r", encoding="utf-8", newline="") as handle:
-        reader = csv.DictReader(handle)
-        for row in reader:
-            source_req_id = _csv_cell_text(row.get("source_req_id")).strip()
-            srs_req_id = _csv_cell_text(row.get("srs_req_id")).strip()
-            if source_req_id and re.fullmatch(r"SRS-REQ-\d{3}", srs_req_id):
-                mapping[source_req_id] = srs_req_id
-    return mapping
-
-
-def _read_srs_statements(path: Path) -> Dict[str, str]:
-    mapping: Dict[str, str] = {}
-    if not path.exists():
-        return mapping
-    with path.open("r", encoding="utf-8", newline="") as handle:
-        for row in csv.DictReader(handle):
-            source_req_id = _csv_cell_text(row.get("source_req_id")).strip()
-            statement = _csv_cell_text(row.get("requirement_statement")).strip()
-            if source_req_id and statement:
-                mapping[source_req_id] = statement
-    return mapping
-
-
-def _require_srs_upstream_map(requirements: List[Requirement], srs_upstream_map: Dict[str, str]) -> None:
-    return None
-
-
-def _direct_upstream_id(source_req_id: str) -> bool:
-    """Allow supplementary-source requirements to remain upstream of DRS."""
-    return is_direct_upstream_source_id(source_req_id)
-
-
-def _upstream_id(source_req_id: str, srs_upstream_map: Dict[str, str]) -> str:
-    return srs_upstream_map.get(source_req_id, source_req_id)
 
 
 def _read_block_inventory(path: Path) -> List[BlockInfo]:
@@ -1143,23 +1128,20 @@ def _render_approved_port_table(rows: List[Dict[str, str]]) -> List[str]:
     return lines if seen else []
 
 
-def _connection_matrix_upstream_ids(
+def _connection_matrix_statements(
     interaction_rows: List[Dict[str, str]],
-) -> Dict[str, Tuple[str, str]]:
-    """Map source cell IDs to the authored SRS matrix ID and exact edge statement."""
-    out: Dict[str, Tuple[str, str]] = {}
-    matrix_counter = 1
+) -> Dict[str, str]:
+    """Map source cells to their exact edge statements."""
+    out: Dict[str, str] = {}
     for row in interaction_rows:
         requirement_ids = (row.get("Requirement IDs") or "").strip()
         source_block = _normalize_block_references((row.get("From block") or "").strip())
         destination_block = _normalize_block_references((row.get("To block") or "").strip())
         if not requirement_ids or not source_block or not destination_block:
             continue
-        upstream_id = f"SRS-REQ-{matrix_counter:03d}"
         statement = f"The {source_block} block shall be connected to the {destination_block} block."
         for requirement_id in [item.strip() for item in requirement_ids.split(";") if item.strip()]:
-            out[requirement_id] = (upstream_id, statement)
-        matrix_counter += 1
+            out[requirement_id] = statement
     return out
 
 
@@ -1372,21 +1354,6 @@ def _terminate_authored_requirement_blocks(lines: List[str]) -> List[str]:
     return normalize_authored_requirement_blocks(lines, ("DRS",))
 
 
-def _ensure_subparagraph_heading_spacing(lines: List[str]) -> List[str]:
-    out: List[str] = []
-    sub_heading_re = re.compile(r"^#{4,6}\s+\d+(?:\.\d+){1,}\.?.*")
-    for line in lines:
-        if sub_heading_re.match(_to_text(line).strip()):
-            while out and not _to_text(out[-1]).strip():
-                out.pop()
-            if out and _to_text(out[-1]).strip() != "<p>&nbsp;</p>":
-                out.extend(["", "<p>&nbsp;</p>", ""])
-            out.append(line)
-            continue
-        out.append(line)
-    return out
-
-
 def _ensure_table_block_spacing(lines: List[str]) -> List[str]:
     out: List[str] = []
 
@@ -1436,6 +1403,9 @@ def _build_heading_registry(lines: List[str]) -> List[Tuple[int, str, str, str]]
         raw_title = match.group(2).strip()
         explicit_id_match = re.search(r"\s*\{#([a-zA-Z0-9_-]+)\}\s*$", raw_title)
         title = re.sub(r"\s*\{#[a-zA-Z0-9_-]+\}\s*$", "", raw_title).strip()
+        bold_title = re.fullmatch(r"\*\*(.*?)\*\*", title)
+        if bold_title:
+            title = bold_title[1]
         base = re.sub(r"[^a-z0-9\s-]", "", title.lower())
         base = re.sub(r"\s+", "-", base).strip("-") or "section"
 
@@ -1584,38 +1554,24 @@ def _drs_source_capability_sentence(statement: str) -> str:
     )
     if match:
         return f"The {match[1]} integrates electronic interfaces for {match[2].rstrip('.')}."
-    text = re.sub(r"^Aim of this document is to explain\s+", "", text, flags=re.I)
+    if (re.search(r"\b(?:register|regmap|address)\b|[_;|]|\b0x[0-9a-f]+\b|(?<=[.!?])\s+[A-Z]", text, re.I)
+            or not re.fullmatch(r"(?:The\s+)?[\w -]+\s+(?:is|integrates|supports|provides|enables)\s+.+[.]?", text, re.I)):
+        return ""
     return text[:1].upper() + text[1:] if text else ""
 
 
 def _drs_top_level_overview(
     rows: List[Tuple[str, str, str]],
-    source_capabilities: List[str] | None = None,
 ) -> str:
     """Summarize approved Digital Top capability families without block detail."""
-    families = (
-        ("data", ("sample", "data", "stream", "fifo", "sensor"),
-         "supports digital acquisition, data movement, and buffering across the recorded integration paths"),
-        ("control", ("configuration", "register", "mode", "control", "status", "interrupt"),
-         "supports configuration, control, status, and interrupt interactions"),
-        ("interfaces", ("spi", "i2c", "ahb", "bus", "protocol", "host"),
-         "provides the recorded serial, bus, and host-facing integration paths"),
-        ("power", ("power/clock", "power mode", "reset", "clock"),
-         "coordinates the recorded power, clock, and operating-mode interactions"),
-    )
-    capabilities = [
-        description for _name, terms, description in families
-        if any(any(term in exchange.casefold() for term in terms) for _source, _target, exchange in rows)
-    ]
+    from workflow_routing import integration_functional_facets
+    capabilities = integration_functional_facets(exchange for _source, _target, exchange in rows)
     if not capabilities:
         return "The approved Digital Top overview is not sufficiently specified by the available architecture evidence."
-    capability_text = capabilities[0] if len(capabilities) == 1 else "; ".join(capabilities[:-1]) + "; and " + capabilities[-1]
-    source_text = " ".join(
-        sentence for sentence in (_drs_source_capability_sentence(item) for item in (source_capabilities or []))
-        if sentence
-    )
-    overview = "The Digital Top is the digital integration layer for the recorded top-level interfaces. It " + capability_text + ". The source material does not define a separate application role."
-    sentences = re.split(r"(?<=[.!?])\s+(?=[A-Z])", (source_text + " " + overview).strip())
+    capability_text = capabilities[0] if len(capabilities) == 1 else ", ".join(capabilities[:-1]) + " and " + capabilities[-1]
+    overview = ("The Digital Top is the digital integration layer for the recorded top-level interfaces. "
+                "It supports " + capability_text + ".")
+    sentences = re.split(r"(?<=[.!?])\s+(?=[A-Z])", overview)
     paragraphs = [" ".join(sentences[index:index + 2]) for index in range(0, len(sentences), 2)]
     return "\n\n".join(paragraphs)
 
@@ -1624,9 +1580,11 @@ def _drs_clock_section_summary(paths: List[Tuple[str, str, str, str, str]]) -> s
     return compose_drs_clock_summary(paths)
 
 
-def _drs_processing_summary(blocks: List[BlockInfo], interactions: List[Tuple[str, str, str]]) -> str:
+def _drs_processing_summary(blocks: List[BlockInfo], interactions: List[Tuple[str, str, str]], *, include_roles: bool = True) -> str:
     role = _drs_topic_narrative("Digital processing blocks", blocks)
     relationships = _drs_section_interaction_summary(interactions)
+    if not include_roles:
+        return relationships
     if role == "need clarification":
         return relationships + " Processing behavior: need clarification."
     return role + " " + relationships
@@ -1667,7 +1625,7 @@ def _drs_shared_facet_rows(blocks: List[BlockInfo], interactions: List[Tuple[str
 
 
 def _drs_rendered_prose_findings(markdown: str, document: ET.Element | None = None) -> List[str]:
-    sections = {"1.2", "3", "3.1", "4.2", "4.3", "4.4", "4.5", "4.6", "4.7", "7"}
+    sections = {"1.2", "3", "3.1", "3.2", "4.2", "4.3", "4.4", "4.5", "4.6", "4.7", "7"}
     findings = []
 
     def inspect(paragraphs: List[Tuple[bool, str]], artifact: str) -> None:
@@ -1767,50 +1725,148 @@ def _drs_block_relationships(block_name: str, interactions: List[Tuple[str, str,
     return "; ".join(relationships) if relationships else "Detailed integration relationship: need clarification."
 
 
+def _drs_has_functional_role(function: str) -> bool:
+    return not (
+        re.search(r"\b(?:represent|described by .* evidence)\b", function, re.I)
+        or re.search(
+            r"\b(?:matrix|table|list)\s+(?:destination\s+source|source\s+destination|port\s+name\s+direction)\b",
+            function, re.I,
+        )
+    )
+
+
+def _drs_block_role(block: BlockInfo, requirement_statements: List[str]) -> str:
+    role = block.function if _drs_has_functional_role(block.function) else _drs_function_summary(
+        block, requirement_statements)
+    return normalize_spec_list_markers(role)
+
+
+def _drs_wake_up_evidence(block_name: str, requirement_statements: List[str]) -> List[str]:
+    pattern = re.compile(rf"\bto wake up the {re.escape(block_name)}\b.*\btrigger an interrupt\b", re.I)
+    return [statement for statement in requirement_statements if pattern.search(statement)]
+
+
+def _drs_block_purpose(block: BlockInfo, requirement_statements: List[str]) -> str:
+    from spec_document_contract import clean_descriptive_review_text
+
+    if _drs_has_functional_role(block.function):
+        return normalize_spec_list_markers(compose_technical_block_purpose(block.name, block.function))
+    purpose = clean_descriptive_review_text(_drs_block_role(block, requirement_statements))
+    if not purpose:
+        raise ValueError("DRS block purpose lacks selected functional evidence: " + block.name)
+    return purpose
+
+
 def _drs_function_summary(
     block: BlockInfo,
     requirement_statements: List[str],
     stage1_descriptions: Optional[List[Dict[str, str]]] = None,
+    *,
+    synthesize: bool = False,
 ) -> str:
     stage1_text = " ".join(
         record.get("statement", "").strip()
         for record in stage1_descriptions or []
         if record.get("statement", "").strip()
     )
-    if not re.search(r"\b(?:represent|described by .* evidence)\b", block.function, re.I):
-        summary = compose_technical_block_purpose(block.name, block.function)
+    if _drs_has_functional_role(block.function):
+        summary = compose_technical_block_purpose(block.name, block.function, synthesize=synthesize,
+                                                 include_functions=synthesize)
+        if synthesize:
+            return summary
         return f"{summary} {stage1_text}".strip() if stage1_text else summary
-    wake_up = re.compile(rf"\bto wake up the {re.escape(block.name)}\b.*\btrigger an interrupt\b", re.I)
-    if any(wake_up.search(statement) for statement in requirement_statements):
+    if _drs_wake_up_evidence(block.name, requirement_statements):
         wake_summary = f"An interrupt triggers {block.name} wake-up."
+        if synthesize:
+            return wake_summary
         return f"{wake_summary} {stage1_text}".strip() if stage1_text else f"{wake_summary} Local processing function: need clarification."
-    if stage1_text:
+    if stage1_text and not synthesize:
         return stage1_text
-    return f"The local processing function of {block.name}: need clarification."
+    return "" if synthesize else f"The local processing function of {block.name}: need clarification."
+
+
+def drs_synthesis_rows(repo_root: Path) -> List[Dict[str, str]]:
+    root = repo_root / "artifacts/stage5_drs"
+    markdown_path = root / "digital_requirements_specification.md"
+    text = markdown_path.read_text(encoding="utf-8")
+    snapshot = re.search(r"(?m)^Snapshot ID:\s*(\S+)", text)
+    if snapshot:
+        from spec_document_contract import assess_descriptive_synthesis, document_synthesis_evidence
+        evidence = document_synthesis_evidence(repo_root, "DRS", snapshot[1])
+        report = assess_descriptive_synthesis(markdown_path, "DRS", evidence, repo_root=repo_root)
+        return [{"section": gap.get("section", ""), "source": gap.get("source", ""),
+                 "decision": "projection_gap", "reason": gap["reason"]} for gap in report["gaps"]]
+    inventory = _read_block_inventory(repo_root / "artifacts/stage2_mirco_arc/block_inventory.csv")
+    interfaces = _read_interface_rows(repo_root / "artifacts/stage2_mirco_arc/interface_catalog.csv")
+    tables = _source_interface_tables_by_block(repo_root, inventory)
+    blocks = _drs_descriptive_blocks(inventory, interfaces, tables)
+    rows = [{"section": "3", "source": "architecture integration evidence",
+             "decision": "projection_gap",
+             "reason": "independent snapshot-bound top-level writing assessment is unavailable"}]
+    audit_path = root / "descriptive_summary_audit.csv"
+    if audit_path.exists():
+        with audit_path.open(encoding="utf-8", newline="") as handle:
+            for row in csv.DictReader(handle):
+                if row.get("section") == "DRS Stage 1 overview descriptions" and row.get("decision") == "projection_gap":
+                    rows.append({**row, "section": "3"})
+                elif row.get("section") == "DRS Stage 1 source descriptions":
+                    rows.append({**row, "section": "3.1", "decision": "projection_gap",
+                                 "reason": "Stage 1 source description has no supported bounded projection"})
+    functions = re.search(r"(?ms)^### (?:\*\*)?3\.[12] Digital Main Functions[^\n]*\n(.*?)(?=^## (?:\*\*)?4\.)", text)
+    for block in blocks:
+        heading = re.search(r"(?m)^#### (?:\*\*)?" + re.escape(block.name) + r"(?:\*\*)?(?:\s*\{[^}]+\})?\s*$",
+                            functions[1]) if functions else None
+        body = functions[1][heading.end():].split("\n#### ", 1)[0] if heading else ""
+        findings = functional_summary_findings(block.function, body)
+        projection = bounded_functional_summary(block.function)
+        for responsibility in projection.responsibilities:
+            if functions and functions[1].casefold().count(responsibility.casefold()) > 1:
+                findings.append("functional_responsibility_repeated_across_topics")
+        rows.append({"section": "3.1", "source": "inventory:" + block.name,
+                     "decision": "projection_gap" if findings else "selected",
+                     "reason": "; ".join(findings)})
+    return rows
+
+
 def _append_drs_block_description_audit(
     path: Path,
     blocks: List[BlockInfo],
     stage1_descriptions: Optional[Dict[str, List[Dict[str, str]]]] = None,
+    *,
+    requirement_statements: Optional[List[str]] = None,
 ) -> None:
+    statements = requirement_statements or []
     with path.open("r", encoding="utf-8", newline="") as handle:
         fieldnames = next(csv.reader(handle))
     with path.open("a", encoding="utf-8", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=fieldnames)
         for order, block in enumerate(blocks, start=1):
+            if not _drs_has_functional_role(block.function):
+                writer.writerow({
+                    "section": "DRS block role projection",
+                    "decision": "rejected",
+                    "reason": "structural_or_trace_only_function_is_not_functional_prose",
+                    "mapped_block": block.name,
+                    "domain": "digital",
+                    "source": "artifacts/stage2_mirco_arc/block_inventory.csv",
+                    "source_evidence": block.function,
+                })
             writer.writerow({
                 "section": "DRS digital block descriptions",
                 "input_order": str(order),
                 "output_order": str(order),
                 "decision": "retained",
+                "reason": "" if _drs_has_functional_role(block.function) else "selected_same_block_requirement_projection",
                 "topic": "Digital block purpose",
                 "scope": "block_local_digital",
                 "scope_decision": "approved_concrete_block",
                 "mapped_block": block.name,
                 "domain": "digital",
-                "statement": compose_technical_block_purpose(block.name, block.function),
+                "statement": _drs_block_purpose(block, statements),
                 "source": "artifacts/stage2_mirco_arc/block_inventory.csv",
                 "source_evidence": block.function,
-                "functional_evidence": block.function,
+                "functional_evidence": (block.function if _drs_has_functional_role(block.function) else
+                                        "\n".join(_drs_wake_up_evidence(block.name, statements))),
             })
         for block_name, records in (stage1_descriptions or {}).items():
             for record in records:
@@ -1818,14 +1874,14 @@ def _append_drs_block_description_audit(
                     "section": "DRS Stage 1 source descriptions",
                     "input_order": "",
                     "output_order": "",
-                    "decision": "retained",
-                    "reason": "complete Stage 1 overview description",
+                    "decision": "projection_gap",
+                    "reason": "Stage 1 source description has no supported bounded projection",
                     "topic": "Digital block purpose",
                     "scope": "block_local_digital",
                     "scope_decision": "explicit source subject",
                     "mapped_block": block_name,
                     "domain": "digital",
-                    "statement": record.get("statement", ""),
+                    "statement": "",
                     "source": record.get("source", ""),
                     "source_evidence": record.get("statement", ""),
                     "functional_evidence": record.get("statement", ""),
@@ -1845,8 +1901,9 @@ def _append_drs_stage1_overview_audit(path: Path, records: List[Dict[str, str]])
                 "section": "DRS Stage 1 overview descriptions",
                 "input_order": str(order),
                 "output_order": str(order),
-                "decision": "retained",
-                "reason": "source-backed descriptive overview",
+                "decision": "retained" if _drs_source_capability_sentence(source_text) else "projection_gap",
+                "reason": "source-backed descriptive overview" if _drs_source_capability_sentence(source_text)
+                          else "unsupported source capability construction; not copied into overview",
                 "topic": "Top Level Overview",
                 "scope": "top_digital",
                 "scope_decision": "approved snapshot scope",
@@ -1962,6 +2019,45 @@ def _append_drs_intro_audit(path: Path, records: List[Dict[str, str]], block_nam
                     "source_evidence": evidence.get("statement", ""),
                     "scope": "top_digital",
                 })
+def drs_source_reference_findings(repo_root: Path, events: List[dict]) -> List[str]:
+    from collections import Counter
+    from spec_document_contract import clean_publication_line, drs_markdown_events, literal_publication_text
+
+    inventory = _read_block_inventory(repo_root / "artifacts/stage2_mirco_arc/block_inventory.csv")
+    sources = _source_interface_tables_by_block(repo_root, inventory)
+    sections = {}
+    active = ""
+    for event in events:
+        if event["kind"] == "heading":
+            match = re.fullmatch(r"9\.\d+\s+(.+)", event["text"])
+            if match:
+                active = match[1]
+            elif event["level"] <= 3:
+                active = ""
+        if active:
+            sections.setdefault(active, []).append(event)
+    findings = []
+    for owner, tables in sources.items():
+        section = sections.get(owner, [])
+        available = Counter(json.dumps(event["rows"], sort_keys=True)
+                            for event in section if event["kind"] == "table")
+        text = literal_publication_text(" ".join(event.get("text", "") for event in section))
+        for title, provenance, source_text in tables:
+            if literal_publication_text(title) not in text or literal_publication_text(provenance) not in text:
+                findings.append("source_table_provenance_missing:" + owner + ":" + title)
+            rendered = _render_source_interface_table(source_text)
+            for event in drs_markdown_events("\n".join(
+                    normalize_spec_list_markers(clean_publication_line(line)) for line in rendered)):
+                if event["kind"] != "table":
+                    continue
+                key = json.dumps(event["rows"], sort_keys=True)
+                if not available[key]:
+                    findings.append("source_table_content_changed:" + owner + ":" + title)
+                else:
+                    available[key] -= 1
+    return findings
+
+
 def _drs_connection_table_findings(events: List[dict], rows: Dict[str, List[Tuple[str, ...]]]) -> List[str]:
     from collections import Counter
     expected_sections = {kind: ("4.7." + str(index) + " " + IPOS_CONNECTION_TABLES[kind][0],
@@ -1991,23 +2087,33 @@ def _drs_connection_table_findings(events: List[dict], rows: Dict[str, List[Tupl
     return findings
 
 
-def validate_drs_descriptive_artifacts(repo_root: Path) -> List[str]:
+def validate_drs_descriptive_artifacts(repo_root: Path, *, snapshot_id: str | None = None) -> List[str]:
     """Apply the shared descriptive contract to existing DRS artifacts."""
     markdown_path = repo_root / "artifacts/stage5_drs/digital_requirements_specification.md"
     audit_path = markdown_path.with_name("descriptive_summary_audit.csv")
     docx_path = markdown_path.with_suffix(".docx")
     if not markdown_path.exists() or not audit_path.exists() or not docx_path.exists():
         return ["DRS descriptive Markdown, audit, or DOCX is missing"]
+    markdown = markdown_path.read_text(encoding="utf-8")
+    document_snapshots = re.findall(r"(?m)^Snapshot ID:[ \t]*(\S+)[ \t]*$", markdown)
+    if snapshot_id is not None and document_snapshots != [snapshot_id]:
+        return ["DRS descriptive Markdown snapshot differs from selected snapshot"]
+    selected_snapshot_id = snapshot_id or (document_snapshots[0] if len(document_snapshots) == 1 else None)
+    snapshot_rows = (load_sqlite_snapshot_input(repo_root, "DRS", snapshot_id=selected_snapshot_id).rows
+                     if selected_snapshot_id else [])
     block_inventory = _read_block_inventory(repo_root / "artifacts/stage2_mirco_arc/block_inventory.csv")
     interface_rows = _read_interface_rows(repo_root / "artifacts/stage2_mirco_arc/interface_catalog.csv")
     tables = _source_interface_tables_by_block(repo_root, block_inventory)
     blocks = _drs_descriptive_blocks(block_inventory, interface_rows, tables)
     port_rows = _read_interface_rows(repo_root / "artifacts/stage2_mirco_arc/source_port_catalog.csv")
+    with (repo_root / "artifacts/stage5_drs/drs_traceability_matrix.csv").open("r", encoding="utf-8", newline="") as handle:
+        drs_statements = [row.get("requirement_statement", "") for row in csv.DictReader(handle)]
     with audit_path.open("r", encoding="utf-8", newline="") as handle:
         audit_rows = list(csv.DictReader(handle))
     findings = validate_drs_block_descriptions(
-        markdown_path.read_text(encoding="utf-8"),
-        [{"name": block.name, "function": block.function} for block in blocks],
+        markdown,
+        [{"name": block.name, "function": block.function,
+          "purpose": _drs_block_purpose(block, drs_statements)} for block in blocks],
         audit_rows, port_rows, docx_path,
     )
     matrix_records = _top_digital_coverage_records(
@@ -2015,10 +2121,10 @@ def validate_drs_descriptive_artifacts(repo_root: Path) -> List[str]:
     )
     expected = _drs_intro_rows([record.get("statement", "") for record in matrix_records],
                                {block.name for block in blocks})
-    markdown = markdown_path.read_text(encoding="utf-8")
     from spec_document_contract import (
         clean_descriptive_review_text, clean_publication_line,
-        publication_text_is_accounted, validate_clean_document_presentation,
+        publication_text_is_accounted, validate_clean_document_presentation, drs_document_events,
+        drs_markdown_events,
     )
     presentation_audit_path = markdown_path.with_name("descriptive_publication_audit.json")
     presentation_audit = json.loads(presentation_audit_path.read_text(encoding="utf-8")) if presentation_audit_path.exists() else {}
@@ -2063,7 +2169,7 @@ def validate_drs_descriptive_artifacts(repo_root: Path) -> List[str]:
             if f"| {name} | {domain_type} | {control} | {function} |" not in markdown or [name, domain_type, control, function] not in docx_tables:
                 findings.append(f"drs_power_domain_row_missing:{name}")
     block_section = re.search(r"(?ms)^### (?:\*\*)?4\.1 Digital block list[^\n]*\n(.*?)(?=^### (?:\*\*)?4\.2 )", markdown)
-    functions_section = re.search(r"(?ms)^### (?:\*\*)?3\.1 Digital Main Functions[^\n]*\n(.*?)(?=^## (?:\*\*)?4\.)", markdown)
+    functions_section = re.search(r"(?ms)^### (?:\*\*)?3\.[12] Digital Main Functions[^\n]*\n(.*?)(?=^## (?:\*\*)?4\.)", markdown)
     if functions_section and re.search(r"(?m)^.*:\s*[•-]\s+", functions_section.group(1)):
         findings.append("drs_low_power_fragment_in_functions")
     if functions_section:
@@ -2071,24 +2177,28 @@ def validate_drs_descriptive_artifacts(repo_root: Path) -> List[str]:
         for name in named_headings:
             if name.strip() in {block.name for block in blocks}:
                 continue
-            if name.strip() not in {topic for topic, _ in DESCRIPTIVE_DIGITAL_TOPIC_SPECS} | {
+            topic_name = re.sub(r"^3\.1\.\d+\s+", "", name.strip())
+            if topic_name not in {topic for topic, _ in DESCRIPTIVE_DIGITAL_TOPIC_SPECS} | {
                 "Arbitration, control, and shared resources", "Power-domain architecture", "Low-power state behavior", "Entry, exit, wake-up, and restore",
                 "Sequencing and domain control", "Low-power responsibility",
             }:
                 findings.append(f"drs_unapproved_function_subparagraph:{name.strip()}")
     if blocks and (not block_section or "| Block | Role | Architectural relationship |" not in block_section.group(1) or ["Block", "Role", "Architectural relationship"] not in docx_tables):
         findings.append("drs_block_roles_table_missing")
-    with (repo_root / "artifacts/stage5_drs/drs_traceability_matrix.csv").open("r", encoding="utf-8", newline="") as handle:
-        drs_statements = [row.get("requirement_statement", "") for row in csv.DictReader(handle)]
     _stage1_overview_records, stage1_block_descriptions = _stage1_overview_descriptive_records(
         repo_root / "artifacts/stage1_requirements/ocr_extracts/index.csv",
         blocks,
     )
+    from workflow_routing import (
+        DescriptiveFunctionalClaim, _ipos_readback_section_findings, drs_fallback_purpose_propositions,
+    )
+    purpose_evidence = None
     for block in blocks:
         purpose = _drs_function_summary(
             block,
             drs_statements,
             stage1_block_descriptions.get(block.name, []),
+            synthesize=True,
         )
         relationship = _drs_block_relationships(block.name, expected["3. Top Level Overview"])
         block_heading = (re.search(rf"(?m)^####\s+(?:\*\*)?{re.escape(block.name)}(?:\*\*)?\s*(?:\{{#[^}}]+\}})?\s*$", functions_section.group(1))
@@ -2096,11 +2206,36 @@ def validate_drs_descriptive_artifacts(repo_root: Path) -> List[str]:
         block_body = functions_section.group(1)[block_heading.end():].split("\n#### ", 1)[0] if block_heading else ""
         if stage1_block_descriptions.get(block.name):
             evidence_present = block.name in block_body and block.name in docx_text
+            if not _drs_has_functional_role(block.function) and selected_snapshot_id:
+                if purpose_evidence is None:
+                    purpose_evidence = resolve_downstream_contract(repo_root, selected_snapshot_id).synthesis_evidence(
+                        repo_root, document="DRS")
+                supported = drs_fallback_purpose_propositions(purpose_evidence, block.name)
+                if supported:
+                    claim = DescriptiveFunctionalClaim(
+                        "independent-fallback-purpose", "purpose",
+                        tuple(value.proposition_id for value in supported),
+                        tuple(dict.fromkeys(value.meaning for value in supported)), (),
+                        tuple(dict.fromkeys(span for value in supported for span in value.spans)))
+                    rendered_body = " ".join(event["text"] for event in drs_markdown_events(block_body)
+                                             if event["kind"] == "paragraph")
+                    evidence_present = bool(block_heading) and not _ipos_readback_section_findings(
+                        rendered_body, (claim,))
+                    word_body = []
+                    active = False
+                    for event in drs_document_events(docx_path):
+                        if event["kind"] == "heading":
+                            if event["text"] == block.name:
+                                active = True
+                            elif active and event["level"] <= 4:
+                                break
+                        elif active and event["kind"] == "paragraph":
+                            word_body.append(event["text"])
+                    evidence_present = evidence_present and not _ipos_readback_section_findings(
+                        " ".join(word_body), (claim,))
             if not evidence_present:
                 findings.append(f"drs_digital_function_missing:{block.name}")
-        role = (_drs_function_summary(block, drs_statements)
-            if re.search(r"\b(?:represent|described by .* evidence)\b", block.function, re.I)
-            else block.function)
+        role = _drs_block_role(block, drs_statements)
         expected_row = f"| {block.name} | {role} | {relationship} |"
         projected_row = clean_publication_line(expected_row)
         if (not block_section or projected_row not in block_section.group(1)
@@ -2112,14 +2247,11 @@ def validate_drs_descriptive_artifacts(repo_root: Path) -> List[str]:
         selected_topics.get("Arbitration and control", [])
         + _shared_resource_access_records(matrix_records)
         + selected_topics.get("Shared digital resources", [])))
-    snapshot_id_match = re.search(r"(?m)^Snapshot ID: (\S+)$", markdown)
-    snapshot_clock_paths = (_drs_clock_path_rows(load_sqlite_snapshot_input(
-        repo_root, "DRS", snapshot_id=snapshot_id_match.group(1)).rows)
-        if snapshot_id_match else [])
+    snapshot_clock_paths = _drs_clock_path_rows(snapshot_rows) if selected_snapshot_id else []
     for topic in DRS_NARRATIVE_ROLE_TERMS:
         if topic.startswith(("4.", "7.")) or topic in {"Arbitration and control", "Shared digital resources"}:
             continue
-        heading = re.search(rf"(?m)^####\s+(?:\*\*)?{re.escape(topic)}(?:\*\*)?\s*(?:\{{#[^}}]+\}})?\s*$", functions_section.group(1)) if functions_section else None
+        heading = re.search(rf"(?m)^####\s+(?:\*\*)?(?:3\.1\.\d+\s+)?{re.escape(topic)}(?:\*\*)?\s*(?:\{{#[^}}]+\}})?\s*$", functions_section.group(1)) if functions_section else None
         body = functions_section.group(1)[heading.end():].split("\n#### ", 1)[0] if heading else ""
         narrative = (_drs_section_interaction_summary(project_architecture_interactions(selected_topics[topic]))
                      if topic in selected_topics else None)
@@ -2128,16 +2260,36 @@ def validate_drs_descriptive_artifacts(repo_root: Path) -> List[str]:
         if topic == "Power and clock islands":
             narrative = _drs_clock_section_summary(_drs_power_clock_routes(snapshot_clock_paths, blocks))
         if topic == "Digital processing blocks" and narrative:
-            narrative = _drs_processing_summary(blocks, project_architecture_interactions(selected_topics[topic]))
+            narrative = _drs_processing_summary(blocks, project_architecture_interactions(selected_topics[topic]), include_roles=False)
         if topic == "Sequencing and domain control":
             narrative = _drs_clock_section_summary(_drs_power_clock_routes(snapshot_clock_paths, blocks))
         if narrative is None:
             continue
         if not publication_text_is_accounted(narrative, body, docx_text, presentation_audit):
             findings.append(f"drs_digital_topic_narrative_missing:{topic}")
-    if functions_section and not publication_text_is_accounted("Priority between simultaneous resource requesters: need clarification.", functions_section.group(1), docx_text, presentation_audit):
-        findings.append("drs_arbitration_boundary_missing")
     shared_section = re.search(r"(?ms)^### (?:\*\*)?4\.2 Arbitration, control, and shared resources[^\n]*\n(.*?)(?=^### (?:\*\*)?4\.3 )", markdown)
+    from workflow_routing import (
+        COMMON_BUS_ARBITRATION_POLICY_GAP, shared_resource_relations, shared_arbitration_policies,
+        realize_descriptive_functional_claim,
+    )
+    from spec_document_contract import descriptive_section_paragraphs
+    policy_sections = {path: descriptive_section_paragraphs(path, {"sections": {"4.2": {}}})["4.2"]
+                       for path in (markdown_path, docx_path)}
+    if selected_snapshot_id and purpose_evidence is None:
+        purpose_evidence = resolve_downstream_contract(repo_root, selected_snapshot_id).synthesis_evidence(
+            repo_root, document="DRS")
+    policies = shared_arbitration_policies(purpose_evidence) if purpose_evidence is not None else ()
+    missing_policy = purpose_evidence is None or not policies or bool(
+        {row["owner"] for row in shared_resource_relations(purpose_evidence)} - {value.subject for value in policies})
+    policy_text = [realize_descriptive_functional_claim(DescriptiveFunctionalClaim(
+        "independent-policy", "functions", (), (meaning,), (), ())) for meaning in policies]
+    for path, paragraphs in policy_sections.items():
+        if any(text not in paragraphs for text in policy_text) or (
+            missing_policy and COMMON_BUS_ARBITRATION_POLICY_GAP not in paragraphs
+        ):
+            findings.append("drs_arbitration_boundary_missing:" + path.name)
+        if not missing_policy and COMMON_BUS_ARBITRATION_POLICY_GAP in paragraphs:
+            findings.append("drs_arbitration_clarification_unexpected:" + path.name)
     shared_narrative = _drs_section_interaction_summary(expected[DRS_INTRO_TOPICS[0][0]])
     if not shared_section or shared_narrative not in shared_section.group(1) or shared_narrative not in docx_text:
         findings.append("drs_shared_section_summary_missing")
@@ -2155,9 +2307,7 @@ def validate_drs_descriptive_artifacts(repo_root: Path) -> List[str]:
             if not performance_section or "| " + " | ".join(output) + " |" not in performance_section.group(1) or list(output) not in docx_tables:
                 findings.append(f"drs_power_reset_output_missing:{output[1]}")
     timing_section = re.search(r"(?ms)^### (?:\*\*)?4\.7 Clock and synchronization across domains[^\n]*\n(.*?)(?=^## (?:\*\*)?5\.)", markdown)
-    snapshot_match = re.search(r"(?m)^Snapshot ID: (\S+)$", markdown)
-    if snapshot_match:
-        snapshot_rows = load_sqlite_snapshot_input(repo_root, "DRS", snapshot_id=snapshot_match.group(1)).rows
+    if selected_snapshot_id:
         from spec_document_contract import drs_document_events
         connection_rows = {"clock": _drs_clock_path_rows(snapshot_rows, preserve_source_fields=True),
                            "reset": _drs_reset_connection_rows(snapshot_rows)}
@@ -2387,6 +2537,8 @@ DEDICATED_SOURCE_TERMS = (
 
 
 def _dedicated_source_label(requirement: Requirement) -> str:
+    if is_interconnect_memory_map_metadata(requirement.source_table_metadata):
+        return str(requirement.source_table_metadata["source_section"])
     source = (requirement.source or "").strip()
     source_lower = source.lower()
     if not source:
@@ -2688,11 +2840,11 @@ def _atomic_block_statement(
 def _connection_matrix_statement(
     block_name: str,
     requirement: Requirement,
-    connection_matrix_upstream: Dict[str, Tuple[str, str]],
+    connection_matrix_upstream: Dict[str, str],
     source_requirement_ids: Set[str],
 ) -> str:
     if requirement.source_req_id in connection_matrix_upstream:
-        edge_statement = connection_matrix_upstream[requirement.source_req_id][1]
+        edge_statement = connection_matrix_upstream[requirement.source_req_id]
         destination = edge_statement.rsplit(" to ", 1)[-1].rstrip(".")
         return f"The {block_name} block shall implement: connection to {destination}."
     return _atomic_block_statement(block_name, requirement, source_requirement_ids)
@@ -2709,7 +2861,6 @@ def _condition_owner_names(requirement: Requirement, block_requirements: Dict[st
 def _detailed_timing_bullets(
     requirements: List[Requirement],
     block_requirements: Dict[str, List[Requirement]],
-    srs_upstream_map: Dict[str, str],
 ) -> List[str]:
     bullets: List[str] = []
     for requirement in requirements:
@@ -2727,7 +2878,7 @@ def _detailed_timing_bullets(
         topic = ", ".join(topics).capitalize() if topics else "Timing behavior"
         bullets.append(
             f"- {topic} applies to {owners}; the involved blocks shall apply the approved condition and response. "
-            f"Covers: {_upstream_id(requirement.source_req_id, srs_upstream_map)}"
+            f"Covers: {requirement.source_req_id}"
         )
     return bullets
 
@@ -2735,7 +2886,6 @@ def _detailed_timing_bullets(
 def _detailed_data_path_bullets(
     requirements: List[Requirement],
     block_requirements: Dict[str, List[Requirement]],
-    srs_upstream_map: Dict[str, str],
 ) -> List[str]:
     bullets: List[str] = []
     for requirement in requirements:
@@ -2757,7 +2907,7 @@ def _detailed_data_path_bullets(
         statement = _descriptive_text(requirement.statement)
         bullets.append(
             f"- {topic}: {statement} Involved blocks: {owners}. "
-            f"Covers: {_upstream_id(requirement.source_req_id, srs_upstream_map)}"
+            f"Covers: {requirement.source_req_id}"
         )
     return bullets
 
@@ -2840,6 +2990,23 @@ def _write_traceability_csv(
     return full_traceability, unassigned
 
 
+def _write_drs_lines(output_path: Path, lines: List[str], shared_sections: Dict[str, List[str]], *,
+                     technical_policy_review: bool = False) -> None:
+    literal_lines = {line for statements in shared_sections.values() for statement in statements
+                     for line in statement.split("\n")}
+    rendered = apply_shared_spec_markdown_formatting([_to_text(item) for item in lines], literal_lines=literal_lines)
+    rendered = _ensure_blank_line_between_paragraphs(rendered)
+    rendered = _ensure_requirement_block_spacing(rendered)
+    rendered = _ensure_table_block_spacing(rendered)
+    rendered = _insert_visible_paragraph_spacers(rendered)
+    rendered = apply_shared_spec_markdown_formatting(rendered, literal_lines=literal_lines, space_subheadings=True)
+    rendered = _terminate_authored_requirement_blocks(rendered)
+    from spec_document_contract import apply_clean_document_presentation
+    rendered = apply_clean_document_presentation(rendered, output_path, "DRS",
+                                                  technical_policy_review=technical_policy_review)
+    output_path.write_text("\n".join(rendered) + "\n", encoding="utf-8")
+
+
 def _write_drs_markdown(
     output_path: Path,
     source_spec: str,
@@ -2860,13 +3027,17 @@ def _write_drs_markdown(
     non_block_context_rows: List[Dict[str, str]],
     crosscheck_decision: str,
     missing_inputs: List[Path],
-    connection_matrix_upstream: Dict[str, Tuple[str, str]],
+    connection_matrix_upstream: Dict[str, str],
     source_requirement_ids: Set[str],
-    srs_upstream_map: Dict[str, str],
     clock_path_rows: List[Tuple[str, str, str, str, str]],
     sync_connection_rows: List[Tuple[str, str, str]],
     document_contract: dict,
     connection_table_rows: Optional[Dict[str, List[Tuple[str, ...]]]] = None,
+    review_overview_only: bool = False,
+    responsibility_evidence: Optional[Mapping] = None,
+    preserved_overview_tables: Optional[List[Dict]] = None,
+    xbar_rows: Optional[List[Dict[str, str]]] = None,
+    approved_connection_ids: Optional[Set[str]] = None,
 ) -> None:
     output_path.parent.mkdir(parents=True, exist_ok=True)
     today = datetime.now().strftime("%Y-%m-%d")
@@ -2884,17 +3055,24 @@ def _write_drs_markdown(
         record
         for record in top_digital_records
         if record.get("evidence_kind", "").casefold() != "power_domain"
+        and record.get("record_type") != "governed_shared_use"
         and record.get("record_type", "").casefold() != "power_domain"
         and "power-domain" not in record.get("source", "").casefold()
         and "included block(s):" not in record.get("statement", "").casefold()
-    ]
-    source_capabilities = [
-        record["statement"] for record in digital_summary_records
-        if record.get("record_type") == "architecture_capability"
+        and record.get("source") in {
+            "artifacts/stage2_mirco_arc/interaction_matrix.csv",
+            "artifacts/stage2_mirco_arc/interface_catalog.csv",
+        }
     ]
     architecture_entries = [record.get("statement", "") for record in digital_summary_records]
     architecture_interactions = project_architecture_interactions(architecture_entries)
     intro_rows = _drs_intro_rows(architecture_entries)
+    shared_sections = shared_document_descriptive_contributions(
+        top_digital_records, document="DRS", structural_evidence=responsibility_evidence)
+    overview_audit = []
+    if responsibility_evidence is not None:
+        from workflow_routing import drs_overview_plan
+        shared_sections["3"], overview_audit = drs_overview_plan(responsibility_evidence)
 
     def append_interaction_context(rows: List[Tuple[str, str, str]], *, include_summary: bool = True) -> None:
         if not rows:
@@ -2956,8 +3134,7 @@ def _write_drs_markdown(
     lines.append("| Category | Naming rule / prefix | Scope | Notes / example |")
     lines.append("|---|---|---|---|")
     lines.append("| Digital authored requirement | DRS-REQ-xxx | Project-specific DRS atomic entries | Covers one upstream requirement per row |")
-    lines.append("| Source digital/system/cross-domain requirement | source_req_id | Stage 1 source requirement catalog | Linked to authored SRS upstream ID |")
-    lines.append("| DRS upstream reference in Covers | SRS-REQ-xxx | Authored SRS requirement catalog | Required for every DRS authored requirement |")
+    lines.extend("| " + " | ".join(row) + " |" for row in DRS_SOURCE_CONVENTION_ROWS)
     lines.append("")
 
     lines.append("### 0.4 Table of tables")
@@ -2996,16 +3173,50 @@ def _write_drs_markdown(
     lines.extend(drs_conventions_markdown(document_contract))
 
     lines.append("## 3. Top Level Overview")
-    lines.append(_drs_top_level_overview(architecture_interactions, source_capabilities))
+    if responsibility_evidence is None:
+        lines.append(_drs_top_level_overview(architecture_interactions))
+    lines.extend(shared_sections.get("3", ()))
     lines.append("")
-    lines.append("### 3.1 Digital Main Functions")
+    if responsibility_evidence is not None:
+        from workflow_routing import document_domain_catalogues
+        catalogues, _ = document_domain_catalogues(responsibility_evidence, document="DRS")
+        for catalogue in catalogues.values():
+            lines.extend([catalogue, ""])
+    lines.append(f"### {'3.2' if xbar_rows else '3.1'} Digital Main Functions")
     lines.append("")
-    for block in digital_block_rows:
+    contribution_claims = []
+    if responsibility_evidence is not None:
+        from workflow_routing import (
+            DescriptiveFunctionalClaim, _ipos_readback_section_findings,
+            compose_document_responsibilities, functional_inventory_meanings, document_block_role_proposals,
+        )
+        responsibilities, responsibility_audit = compose_document_responsibilities(
+            responsibility_evidence, document="DRS")
+        responsibility_audit.extend(overview_audit)
+        lines.extend([*responsibilities, ""])
+        output_path.with_name("responsibility_synthesis_audit.json").write_text(
+            json.dumps(responsibility_audit, indent=2), encoding="utf-8")
+        output_path.with_name("descriptive_synthesis_proposals.json").write_text(
+            json.dumps({"snapshot_id": snapshot_id, "document": "DRS", "authority": False,
+                        "proposals": document_block_role_proposals(responsibility_evidence),
+                        "descriptive_scope_review": responsibility_evidence.get("descriptive_scope_review"),
+                        "review_status": "NON_AUTHORITATIVE_DESTINATION_REVIEW_REQUIRED"}, indent=2),
+            encoding="utf-8")
+        contribution_claims = [
+            DescriptiveFunctionalClaim("rendered-contribution", "functions", (), (meaning,), (), ())
+            for row in responsibility_evidence["inventory"]
+            if row["applicable"] and any(item.get("owner") == row["owner"] for item in responsibility_audit)
+            for meaning in functional_inventory_meanings(row["owner"], row["statement"])
+        ]
+    for statement in shared_sections.get("3.1", ()):
+        lines.extend([statement, ""])
+    for block in (digital_block_rows if responsibility_evidence is None else ()):
         lines.append(f"#### {block.name}")
         lines.append(_drs_function_summary(
             block,
             [req.statement for req in requirements],
             stage1_block_descriptions.get(block.name, []),
+            synthesize=True,
         ))
         lines.append("")
     digital_topics = DESCRIPTIVE_DIGITAL_TOPIC_SPECS
@@ -3023,29 +3234,64 @@ def _write_drs_markdown(
             (combined_topic if topic == "Arbitration and control" else topic): (combined_entries if topic == "Arbitration and control" else entries)
             for topic, entries in digital_summary.items() if topic != "Shared digital resources"
         }
+    processing_claims = ()
+    missing_arbitration_policy = True
+    policies = ()
+    if responsibility_evidence is not None:
+        from workflow_routing import (
+            ARBITRATION_POLICY_GAP, document_processing_claims, realize_descriptive_functional_claim,
+            shared_resource_relations, shared_resource_meaning, shared_arbitration_policies,
+        )
+        processing_claims = document_processing_claims(responsibility_evidence)
+        resource_relations = shared_resource_relations(responsibility_evidence)
+        policies = shared_arbitration_policies(responsibility_evidence)
+        missing_arbitration_policy = (not policies
+            or bool({row["owner"] for row in resource_relations} - {value.subject for value in policies}))
+        if resource_relations:
+            digital_summary.setdefault(combined_topic, [])
+        if processing_claims:
+            digital_summary.setdefault("Digital processing blocks", [])
     if digital_summary:
         for topic, entries in digital_summary.items():
             topic_rows = project_architecture_interactions(entries)
-            if topic_rows:
+            if (topic_rows or (topic == "Digital processing blocks" and processing_claims)
+                    or (topic == combined_topic and responsibility_evidence is not None and resource_relations)):
                 lines.append(f"#### {topic}")
                 if topic == "Power and clock islands":
                     lines.append(_drs_clock_section_summary(_drs_power_clock_routes(clock_path_rows, digital_block_rows)))
                     lines.append(_drs_section_interaction_summary(topic_rows))
                 else:
                     narrative = _drs_section_interaction_summary(topic_rows)
+                    if topic == combined_topic and responsibility_evidence is not None:
+                        meanings = tuple(shared_resource_meaning(resource) for resource in resource_relations)
+                        narrative = "\n\n".join(realize_descriptive_functional_claim(DescriptiveFunctionalClaim(
+                            "shared-resources", "functions", (), (meaning,), (), ())) for meaning in (*meanings, *policies))
+                        if topic_rows:
+                            narrative += ("\n\n" if narrative else "") + _drs_section_interaction_summary(topic_rows)
                     if topic == "Digital processing blocks":
-                        narrative = _drs_processing_summary(digital_block_rows, topic_rows)
+                        if responsibility_evidence is not None:
+                            narrative = "\n\n".join(realize_descriptive_functional_claim(claim)
+                                                    for claim in processing_claims)
+                            if topic_rows:
+                                narrative += ("\n\n" if narrative else "") + _drs_section_interaction_summary(topic_rows)
+                        else:
+                            narrative = _drs_processing_summary(digital_block_rows, topic_rows, include_roles=False)
                     lines.append(narrative)
                 if topic == combined_topic:
-                    lines.append("Priority between simultaneous resource requesters: need clarification.")
+                    if responsibility_evidence is None:
+                        lines.append("Priority between simultaneous resource requesters: need clarification.")
+                    elif {row["owner"] for row in resource_relations} - {value.subject for value in policies}:
+                        lines.append(ARBITRATION_POLICY_GAP)
                 lines.append("")
                 if topic != "Power and clock islands":
                     append_interaction_context(topic_rows, include_summary=False)
-    else:
+    elif responsibility_evidence is None:
         lines.append("No descriptive digital functions were identified in the approved architecture context.")
         lines.append("")
     low_power_grouped, _low_power_audit = assemble_low_power_descriptive(
-        top_digital_records,
+        digital_summary_records + [
+            record for record in top_digital_records if record.get("evidence_kind") == "power_domain"
+        ],
         repo_root=_resolve_repo_root(),
         profile="drs",
     )
@@ -3083,18 +3329,23 @@ def _write_drs_markdown(
         interface_rows_for_topic = project_architecture_interfaces(context)
         other_context = [entry for entry in context if not project_architecture_interactions([entry])
                          and not project_architecture_interfaces([entry])]
+        if contribution_claims:
+            other_context = [entry for entry in other_context if not any(
+                not _ipos_readback_section_findings(entry, (claim,)) for claim in contribution_claims)]
         if not interaction_rows and not interface_rows_for_topic and not other_context:
             continue
         if not power_table_rendered:
             lines.append(f"#### {topic}")
         if interaction_rows:
             if topic == "Sequencing and domain control":
-                role = _drs_topic_narrative("Power and clock islands", digital_block_rows)
-                if role != "need clarification":
-                    lines.append(role)
-                lines.append(_drs_clock_section_summary(_drs_power_clock_routes(clock_path_rows, digital_block_rows)))
+                if responsibility_evidence is None:
+                    role = _drs_topic_narrative("Power and clock islands", digital_block_rows)
+                    if role != "need clarification":
+                        lines.append(role)
+                    lines.append(_drs_clock_section_summary(_drs_power_clock_routes(clock_path_rows, digital_block_rows)))
                 lines.append(_drs_section_interaction_summary(interaction_rows))
-                lines.append("Domain transition ordering and reset-release dependencies: need clarification.")
+                if responsibility_evidence is None:
+                    lines.append("Domain transition ordering and reset-release dependencies: need clarification.")
                 lines.append("")
             else:
                 lines.append(_drs_section_interaction_summary(interaction_rows))
@@ -3112,11 +3363,22 @@ def _write_drs_markdown(
             lines.append(f"The {domain_description.group(1)} is a domain that {domain_description.group(2)}" if domain_description else entry)
         lines.append("")
 
+    if review_overview_only:
+        overview_lines = lines[lines.index("## 3. Top Level Overview"):]
+        if preserved_overview_tables is not None:
+            from spec_document_contract import preserve_drs_overview_tables
+            overview_lines = preserve_drs_overview_tables(overview_lines, preserved_overview_tables)
+        _write_drs_lines(output_path, overview_lines, shared_sections, technical_policy_review=True)
+        return
+    if preserved_overview_tables is not None:
+        from spec_document_contract import preserve_drs_overview_tables
+        start = lines.index("## 3. Top Level Overview")
+        lines[start:] = preserve_drs_overview_tables(lines[start:], preserved_overview_tables)
     lines.append("## 4. Digital requirements")
     lines.append("")
     lines.append("Digital integration paths and their authored requirements are distinguished below from block-local behavior.")
     if unmapped_requirements:
-        lines.append("Residual digital-relevant requirements are captured in the requirement catalog with SRS upstream Covers links.")
+        lines.append("Residual digital-relevant requirements are captured in the requirement catalog with frozen source Covers links.")
     else:
         lines.append("All selected digital-relevant requirements are mapped to at least one digital block section.")
     lines.append("")
@@ -3128,8 +3390,7 @@ def _write_drs_markdown(
         lines.append("| Block | Role | Architectural relationship |")
         lines.append("|---|---|---|")
         for block in digital_block_rows:
-            role = (_drs_function_summary(block, [req.statement for req in requirements])
-                    if re.search(r"\b(?:represent|described by .* evidence)\b", block.function, re.I) else block.function)
+            role = _drs_block_role(block, [req.statement for req in requirements])
             lines.append(f"| {block.name} | {role} | {_drs_block_relationships(block.name, architecture_interactions)} |")
     else:
         lines.append("No digital blocks are included in this document.")
@@ -3140,7 +3401,11 @@ def _write_drs_markdown(
     facet_rows = _drs_shared_facet_rows(digital_block_rows, intro_rows[DRS_INTRO_TOPICS[0][0]])
     for facet, evidence in sorted(facet_rows, key=lambda row: row[1] == "need clarification"):
         lines.append(f"{facet}: {evidence}")
-    lines.append("Priority between simultaneous resource requesters: need clarification.")
+    lines.extend(realize_descriptive_functional_claim(DescriptiveFunctionalClaim(
+        "shared-resource-policy", "functions", (), (meaning,), (), ())) for meaning in policies)
+    if missing_arbitration_policy:
+        from workflow_routing import COMMON_BUS_ARBITRATION_POLICY_GAP
+        lines.append(COMMON_BUS_ARBITRATION_POLICY_GAP)
     lines.append("")
     append_interaction_context(intro_rows[DRS_INTRO_TOPICS[0][0]], include_summary=False)
     lines.append("")
@@ -3232,7 +3497,7 @@ def _write_drs_markdown(
             focus = "Interrupt status or wake-up" if re.search(r"irq|interrupt", statement) else (
                 "Clock or synchronization" if re.search(r"clock|synchron|gated", statement) else "Recovery or latency"
             )
-            lines.append(f"| {focus} | {requirement.source_req_id} | {_upstream_id(requirement.source_req_id, srs_upstream_map)} |")
+            lines.append(f"| {focus} | {requirement.source_req_id} | {requirement.source_req_id} |")
         lines.append("")
     lines.append("")
 
@@ -3287,13 +3552,25 @@ def _write_drs_markdown(
             paragraph_number = f"6.3.{dedicated_index}"
             lines.append(f"##### {paragraph_number} {group_name} {{#{_anchor_slug(group_name)}}}")
             lines.append("")
+            memory_map_entries: List[Tuple[Mapping[str, object], str, str]] = []
             for req in sorted(dedicated_groups[group_name], key=lambda item: drs_id_map.get(item.source_req_id, item.source_req_id)):
                 if req.source_req_id in emitted_source_ids:
                     continue
                 emitted_source_ids.add(req.source_req_id)
                 lines.append(f"[{drs_id_map[req.source_req_id]}] Requirement:")
                 lines.extend(_source_body_lines(req))
-                lines.append(f"Covers: {_upstream_id(req.source_req_id, srs_upstream_map)}")
+                upstream_id = req.source_req_id
+                lines.append(f"Covers: {upstream_id}")
+                lines.append("")
+                if req.source_table_metadata:
+                    memory_map_entries.append(
+                        (req.source_table_metadata, drs_id_map[req.source_req_id], upstream_id)
+                    )
+            table_groups: Dict[str, List[Tuple[Mapping[str, object], str, str]]] = defaultdict(list)
+            for entry in memory_map_entries:
+                table_groups[memory_map_table_identity(entry[0])].append(entry)
+            for table_id in sorted(table_groups):
+                lines.extend(render_interconnect_memory_map_table(table_groups[table_id]))
                 lines.append("")
 
     for domain in ["DIG", "XDN"]:
@@ -3320,7 +3597,7 @@ def _write_drs_markdown(
             emitted_source_ids.add(req.source_req_id)
             lines.append(f"[{drs_id_map[req.source_req_id]}] Requirement:")
             lines.append(req.statement)
-            lines.append(f"Covers: {_upstream_id(req.source_req_id, srs_upstream_map)}")
+            lines.append(f"Covers: {req.source_req_id}")
             lines.append("")
 
     lines.append("#### Use case, user specific")
@@ -3344,7 +3621,7 @@ def _write_drs_markdown(
                 emitted_source_ids.add(req.source_req_id)
                 lines.append(f"[{drs_id_map[req.source_req_id]}] Requirement:")
                 lines.extend(_source_body_lines(req))
-                lines.append(f"Covers: {_upstream_id(req.source_req_id, srs_upstream_map)}")
+                lines.append(f"Covers: {req.source_req_id}")
                 lines.append("")
 
     lines.append("## 7. Interfaces and mixed-signal interactions")
@@ -3383,10 +3660,10 @@ def _write_drs_markdown(
             authored_req_counter += 1
             lines.append(f"[{drs_id_map[req.source_req_id]}] Requirement:")
             if req.source_req_id in connection_matrix_upstream:
-                lines.append(connection_matrix_upstream[req.source_req_id][1])
+                lines.append(connection_matrix_upstream[req.source_req_id])
             else:
                 lines.extend(_source_body_lines(req))
-            lines.append(f"Covers: {_upstream_id(req.source_req_id, srs_upstream_map)}")
+            lines.append(f"Covers: {req.source_req_id}")
             lines.append("")
     else:
         lines.append("No approved top-level integration requirements were identified in the current snapshot.")
@@ -3407,14 +3684,14 @@ def _write_drs_markdown(
         unique_upstream = {}
         for req in reqs_sorted:
             upstream = connection_matrix_upstream.get(req.source_req_id)
-            if upstream and not upstream[1].startswith(f"The {block.name} block"):
+            if upstream and not upstream.startswith(f"The {block.name} block"):
                 continue
             if req.source_req_id in emitted_source_ids:
                 continue
-            unique_upstream[upstream[0] if upstream else req.source_req_id] = req
+            unique_upstream[upstream if upstream else req.source_req_id] = req
         reqs_sorted = list(unique_upstream.values())
         lines.append(f"### 9.{idx} {block.name}")
-        lines.append(compose_technical_block_purpose(block.name, block.function))
+        lines.append(_drs_block_purpose(block, [requirement.statement for requirement in requirements]))
         lines.append("")
 
         for table_index, (title, provenance, table_text) in enumerate(source_tables_for_block, start=1):
@@ -3470,7 +3747,7 @@ def _write_drs_markdown(
                     source_requirement_ids,
                 ).splitlines()
             )
-            upstream_id = _upstream_id(req.source_req_id, srs_upstream_map)
+            upstream_id = req.source_req_id
             lines.append(f"Covers: {upstream_id}")
             lines.append("")
             lines.append("")
@@ -3489,6 +3766,10 @@ def _write_drs_markdown(
         for row in non_block_context_rows:
             grouped_context[_non_block_context_label(row.get("Non-Block Function Context") or "")].append(row)
         for context_index, (context, rows) in enumerate(sorted(grouped_context.items()), start=1):
+            if (xbar_rows and context.casefold() == "xbar connection matrix"
+                    and not any((req_id := (row.get("Requirement ID") or "").strip()) in requirements_by_source_id
+                                and req_id in drs_id_map and req_id not in emitted_source_ids for row in rows)):
+                continue
             paragraph_number = f"6.4.{context_index}"
             lines.append(f"### {paragraph_number} {context} {{#{_anchor_slug(paragraph_number + ' ' + context)}}}")
             lines.append("")
@@ -3502,7 +3783,7 @@ def _write_drs_markdown(
                 emitted_source_ids.add(source_req_id)
                 lines.append(f"[{drs_id_map[source_req_id]}] Requirement:")
                 lines.extend(_source_body_lines(requirement))
-                lines.append(f"Covers: {_upstream_id(source_req_id, srs_upstream_map)}")
+                lines.append(f"Covers: {source_req_id}")
                 lines.append(f"Source paragraph: {_display_non_block_source(row)}")
                 lines.append("")
 
@@ -3520,6 +3801,11 @@ def _write_drs_markdown(
     lines.append("")
 
     lines = arrange_drs_contract_lines(lines, document_contract)
+    if xbar_rows:
+        from snapshot_publication import render_xbar_subsection
+        if approved_connection_ids is None:
+            raise ValueError("XBAR publication requires approved connection IDs.")
+        lines = render_xbar_subsection(lines, xbar_rows, approved_connection_ids)
     lines = _apply_explicit_heading_ids(lines)
     heading_registry = _build_heading_registry(lines)
     first_numbered_index = next(
@@ -3560,16 +3846,7 @@ def _write_drs_markdown(
             toc_lines if line == marker_toc else nav_lines if line == marker_nav else [line]
         )
     ]
-    lines_rendered: List[str] = apply_shared_spec_markdown_formatting([_to_text(item) for item in lines])
-    lines_rendered = _ensure_blank_line_between_paragraphs(lines_rendered)
-    lines_rendered = _ensure_requirement_block_spacing(lines_rendered)
-    lines_rendered = _ensure_subparagraph_heading_spacing(lines_rendered)
-    lines_rendered = _ensure_table_block_spacing(lines_rendered)
-    lines_rendered = _insert_visible_paragraph_spacers(lines_rendered)
-    lines_rendered = _terminate_authored_requirement_blocks(lines_rendered)
-    from spec_document_contract import apply_clean_document_presentation
-    lines_rendered = apply_clean_document_presentation(lines_rendered, output_path, "DRS")
-    output_path.write_text("\n".join(lines_rendered) + "\n", encoding="utf-8")
+    _write_drs_lines(output_path, lines, shared_sections)
 
 
 def _write_stage_report(
@@ -3677,7 +3954,8 @@ def _convert_markdown_to_docx(
     ]
     if reference_template_path is not None:
         cmd[6:6] = ["--reference-doc", str(reference_template_path)]
-    rc = subprocess.run(cmd, cwd=repo_root).returncode
+    cmd.extend(["--resource-path", str(markdown_path.parent)])
+    rc = run_background(cmd, cwd=repo_root).returncode
     if rc != 0:
         raise RuntimeError(f"DRS md->docx conversion failed with exit code {rc}")
     _apply_docx_table_grid(output_docx_path)
@@ -3753,7 +4031,6 @@ def main() -> int:
     parser.add_argument("--block-inventory", default="artifacts/stage2_mirco_arc/block_inventory.csv", help="Block inventory CSV")
     parser.add_argument("--interface-catalog", default="artifacts/stage2_mirco_arc/interface_catalog.csv", help="Interface catalog CSV")
     parser.add_argument("--architecture-crosscheck", default="artifacts/stage2_mirco_arc/architecture_crosscheck_report.md", help="Architecture crosscheck report markdown")
-    parser.add_argument("--srs-traceability", default="artifacts/stage3_srs/srs_traceability_matrix.csv", help="SRS traceability CSV (source_req_id -> srs_req_id)")
     parser.add_argument("--out-drs-md", default="artifacts/stage5_drs/digital_requirements_specification.md", help="Output DRS markdown path")
     parser.add_argument("--out-drs-docx", default="artifacts/stage5_drs/digital_requirements_specification.docx", help="Output DRS DOCX path")
     parser.add_argument("--out-traceability-csv", default="artifacts/stage5_drs/drs_traceability_matrix.csv", help="Output DRS traceability CSV path")
@@ -3773,7 +4050,7 @@ def main() -> int:
     _append_log(repo_root, script_name, "START")
 
     guard_cmd = [sys.executable, "scripts/guard_stage2_plus_spec_independence.py", "--quiet"]
-    guard_rc = subprocess.run(guard_cmd, cwd=repo_root).returncode
+    guard_rc = run_background(guard_cmd, cwd=repo_root).returncode
     if guard_rc != 0:
         print("DRS agent run: FAIL (Stage 2+ source-spec independence guard failed)")
         _append_log(repo_root, script_name, f"FAIL stage2_plus_guard_exit={guard_rc}")
@@ -3798,13 +4075,17 @@ def main() -> int:
     context = json.loads((repo_root / "config" / "project_context.json").read_text(encoding="utf-8"))
     requirement_input, selection = resolve_complete_authoritative_input(
         repo_root,
-        "4",
+        "5",
         project_id=str(context.get("project_name") or repo_root.name),
         snapshot_id=args.snapshot_id,
     )
     downstream_contract = resolve_downstream_contract(repo_root, requirement_input.snapshot_id)
+    from frozen_review import resolve_review_bundle
+    from snapshot_publication import publish_spec, validate_spec_publication
+
+    figure_payload = resolve_review_bundle(repo_root, requirement_input.snapshot_id)
     coherence = validate_generation_inputs(
-        repo_root, requirement_input.snapshot_id, upstream_stages=("SRS",),
+        repo_root, requirement_input.snapshot_id,
     )
     if coherence["decision"] != "PASS":
         raise RuntimeError(f"Downstream snapshot coherence blocked DRS generation: {coherence['finding_count']} findings")
@@ -3814,7 +4095,6 @@ def main() -> int:
     block_inventory_csv = (repo_root / args.block_inventory).resolve()
     interface_catalog_csv = (repo_root / args.interface_catalog).resolve()
     architecture_crosscheck_md = (repo_root / args.architecture_crosscheck).resolve()
-    srs_traceability_csv = (repo_root / args.srs_traceability).resolve()
 
     out_drs_md = (repo_root / args.out_drs_md).resolve()
     document_version = document_version_for_snapshot(out_drs_md, requirement_input.snapshot_id)
@@ -3878,18 +4158,13 @@ def main() -> int:
         }
         refresh_ledger(repo_root, snapshot_id=requirement_input.snapshot_id, source_rows=requirement_input.rows)
         req_to_block = _read_req_to_block(req_block_trace_csv)
-        srs_upstream_map = _read_srs_upstream_map(srs_traceability_csv)
-        srs_statements = _read_srs_statements(srs_traceability_csv)
-        for requirement in all_requirements:
-            if requirement.source_req_id in srs_statements:
-                requirement.statement = srs_statements[requirement.source_req_id]
         block_inventory = _read_block_inventory(block_inventory_csv)
         _require_block_functions(block_inventory)
         block_by_name = {block.name: block for block in block_inventory}
         interface_rows = _read_interface_rows(interface_catalog_csv)
         source_port_rows = _read_interface_rows(repo_root / "artifacts/stage2_mirco_arc/source_port_catalog.csv")
         interaction_rows = _read_interaction_rows((repo_root / "artifacts/stage2_mirco_arc/interaction_matrix.csv").resolve())
-        connection_matrix_upstream = _connection_matrix_upstream_ids(interaction_rows)
+        connection_matrix_upstream = _connection_matrix_statements(interaction_rows)
         connection_matrix_source_owners = _connection_matrix_source_owners(interaction_rows)
         crosscheck_decision = _extract_crosscheck_decision(architecture_crosscheck_md)
         source_interface_tables = _source_interface_tables_by_block(repo_root, block_inventory)
@@ -3902,10 +4177,7 @@ def main() -> int:
             for row in non_block_context_rows
             if row.get("Requirement ID", "").strip()
         }
-        approved_architecture_rows = read_selected_low_power_audit(
-            srs_traceability_csv.with_name("descriptive_low_power_audit.csv")
-        )
-        approved_architecture_rows.extend(source_architecture_capability_records)
+        approved_architecture_rows = list(source_architecture_capability_records)
 
         digital_blocks = _inventory_digital_blocks(block_inventory, interface_rows)
         stage1_overview_records, stage1_block_descriptions = _stage1_overview_descriptive_records(
@@ -3938,8 +4210,6 @@ def main() -> int:
                     notes=r.notes,
                 )
             )
-
-            _require_srs_upstream_map(normalized_requirements, srs_upstream_map)
 
         block_requirements, unmapped_requirements = _map_requirements_to_digital_blocks(
             normalized_requirements,
@@ -4002,6 +4272,7 @@ def main() -> int:
             out_drs_md.with_name("top_digital_coverage_audit.csv"),
             coverage_audit,
         )
+        descriptive_records.extend(downstream_contract.shared_descriptive_context(repo_root, document="DRS"))
         _write_drs_markdown(
             out_drs_md,
             source_spec,
@@ -4024,17 +4295,20 @@ def main() -> int:
             missing_inputs,
             connection_matrix_upstream,
             {requirement.source_req_id for requirement in all_requirements},
-            srs_upstream_map,
             _drs_clock_path_rows(requirement_input.rows),
             _drs_sync_connection_rows(requirement_input.rows, source_port_rows),
             document_contract,
             connection_table_rows={"clock": _drs_clock_path_rows(requirement_input.rows, preserve_source_fields=True),
                                    "reset": _drs_reset_connection_rows(requirement_input.rows)},
+            responsibility_evidence=downstream_contract.synthesis_evidence(repo_root, document="DRS"),
+            xbar_rows=drs_xbar_rows(figure_payload),
+            approved_connection_ids=downstream_contract.source_ids_for_target("DRS"),
         )
         _append_drs_block_description_audit(
             out_drs_md.with_name("descriptive_summary_audit.csv"),
             _drs_descriptive_blocks(block_inventory, interface_rows, source_interface_tables),
             stage1_block_descriptions,
+            requirement_statements=[requirement.statement for requirement in normalized_requirements],
         )
         _append_drs_stage1_overview_audit(
             out_drs_md.with_name("descriptive_summary_audit.csv"),
@@ -4044,14 +4318,23 @@ def main() -> int:
             out_drs_md.with_name("descriptive_summary_audit.csv"), descriptive_records,
             {block.name for block in _drs_descriptive_blocks(block_inventory, interface_rows, source_interface_tables)},
         )
+        publish_spec(repo_root, requirement_input.snapshot_id, out_drs_md, "DRS", frozen_payload=figure_payload)
+        write_shared_descriptive_audit(out_drs_md, descriptive_records, document="DRS",
+                                      snapshot_id=requirement_input.snapshot_id)
         docx_generated = False
         if shutil.which("pandoc") is None:
             raise RuntimeError("pandoc is required for DRS DOCX generation but is not available on PATH")
         if docx_reference_template is not None and not docx_reference_template.exists():
             raise FileNotFoundError(f"Missing DOCX reference template: {docx_reference_template}")
         _convert_markdown_to_docx(out_drs_md, out_drs_docx, docx_reference_template, repo_root)
-        contract_findings = validate_drs_document_contract(repo_root, check_metadata=False)
-        contract_findings.extend(validate_drs_descriptive_artifacts(repo_root))
+        validate_spec_publication(repo_root, requirement_input.snapshot_id, out_drs_md, out_drs_docx, "DRS",
+                                  frozen_payload=figure_payload)
+        write_descriptive_writing_quality(out_drs_md, "DRS", drs_synthesis_rows(repo_root))
+        contract_findings = validate_drs_document_contract(
+            repo_root, check_metadata=False, snapshot_id=requirement_input.snapshot_id)
+        contract_findings.extend(validate_drs_descriptive_artifacts(repo_root, snapshot_id=requirement_input.snapshot_id))
+        contract_findings.extend(validate_shared_descriptive_artifacts(
+            repo_root, out_drs_md, document="DRS", snapshot_id=requirement_input.snapshot_id))
         if contract_findings:
             raise RuntimeError("DRS contract failed: " + "\n".join(contract_findings))
         metadata = drs_contract_metadata(repo_root, document_contract)
@@ -4073,13 +4356,11 @@ def main() -> int:
         with out_stage_report.open("a", encoding="utf-8") as handle:
             handle.write(f"\n## Executed DRS document contract\n\nVersion: {document_contract['version']}\n\nTemplate SHA-256: {document_contract['sha256']}\n\n")
             for rule in document_contract["mandatory_rules"]:
-                handle.write(f"- {rule}: PASS\n")
+                handle.write(f"- {rule}: {metadata['rules'][rule]}\n")
         drs_crosscheck_cmd = [sys.executable, "scripts/run_drs_crosscheck_agent.py"]
-        if args.snapshot_id:
-            drs_crosscheck_cmd += ["--snapshot-id", args.snapshot_id]
-        else:
-            drs_crosscheck_cmd.append("--use-latest-approved")
-        drs_crosscheck_rc = subprocess.run(drs_crosscheck_cmd, cwd=repo_root).returncode
+        drs_crosscheck_cmd += ["--snapshot-id", requirement_input.snapshot_id]
+        drs_crosscheck_rc = run_background(drs_crosscheck_cmd, cwd=repo_root,
+                                        ).returncode
         if drs_crosscheck_rc != 0:
             raise RuntimeError(f"DRS crosscheck failed with exit code {drs_crosscheck_rc}")
         final_coherence = validate_generated_drs(repo_root, requirement_input.snapshot_id)

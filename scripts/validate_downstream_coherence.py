@@ -9,18 +9,21 @@ or a prerequisite for interpreting the downstream contract.
 from __future__ import annotations
 
 import argparse
-import csv
 import hashlib
 import json
 import re
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, Mapping
 from xml.etree import ElementTree
 
 from approved_snapshot_resolver import ApprovedResolverError, resolve_complete_authoritative_input, resolve_governed_descriptive_context
-from requirement_allocation_policy import requires_hierarchy_parent
+from csv_artifacts import csv_artifact_reader
+from final_sysml_timing import timed_step
+from sysml_generation_service import reuse_sysml_descriptive_models
+from requirement_allocation_policy import requires_hierarchy_parent, target_domain
+from snapshot_manager import reuse_snapshot_row_validation
 from workflow_routing import (
     validate_document_author_fields,
     approved_snapshot_candidate_rows,
@@ -31,7 +34,10 @@ from workflow_routing import (
     build_ipos_normalized_records,
     extract_ipos_structural_function_name,
 )
-from spec_document_contract import validate_materialization_chain, validate_drs_document_contract, validate_ipos_document_contract
+from spec_document_contract import (
+    reuse_embedded_contract_parsing, validate_materialization_chain,
+    validate_drs_document_contract, validate_ipos_document_contract,
+)
 
 TRACE_ARTIFACTS = {
     "SRS": Path("artifacts/stage3_srs/srs_traceability_matrix.csv"),
@@ -107,6 +113,11 @@ def normalize_human_label(value: object) -> str:
     return " ".join(text.split())
 
 
+def profile_classification_domain(value: object) -> str:
+    return {"analog": "analog", "mixed signal": "analog", "digital": "digital",
+            "digital or system": "digital"}.get(normalize_human_label(value), "")
+
+
 def human_label_key(value: object) -> str:
     """Return the central semantic key for a human-readable label."""
     normalized = normalize_human_label(value)
@@ -180,14 +191,17 @@ class DownstreamContract:
         return not self.source_ids_for_target(target) and not rows
 
     def descriptive_context(self, repo_root: Path, *, block: str = "", domain: str = "") -> tuple[dict, ...]:
+        from governed_descriptive_scope import descriptive_scope
         records = resolve_governed_descriptive_context(
             repo_root, snapshot_id=self.snapshot_id, project_id=_project_id(repo_root),
         )
         scoped = []
         for record in records:
+            if not record.get("mapped_block"):
+                continue
             owners = [value for value in self.expected.values()
                       if human_label_key(value.get("approved_block", "")) == human_label_key(record["mapped_block"])]
-            owner_domains = {value.get("owning_domain", "") for value in owners if value.get("owning_domain")}
+            owner_domains = {target_domain(value.get("owning_target", "")) for value in owners}
             if owner_domains and record["domain"] not in owner_domains:
                 raise DownstreamCoherenceError("Admitted descriptive domain conflicts with approved ownership: " + record["record_id"])
             if block and human_label_key(record["mapped_block"]) != human_label_key(block):
@@ -198,6 +212,36 @@ class DownstreamContract:
                 scoped.append(record)
         return tuple(scoped)
 
+    def shared_descriptive_context(
+        self, repo_root: Path, *, document: str, block: str = "", domain: str = "",
+    ) -> tuple[dict, ...]:
+        from governed_descriptive_scope import project_shared_descriptive_uses
+
+        records = resolve_governed_descriptive_context(
+            repo_root, snapshot_id=self.snapshot_id, project_id=_project_id(repo_root),
+        )
+        projected = project_shared_descriptive_uses(records, document=document, block=block, domain=domain)
+        if document == "IPOS" and projected:
+            target = {"digital": "Digital IPOS", "analog": "Analog IPOS"}.get(domain)
+            if not target or not any(
+                human_label_key(value.get("approved_block", "")) == human_label_key(block)
+                and value.get("owning_target") == target
+                for value in self.expected.values()
+            ):
+                raise DownstreamCoherenceError("Shared descriptive consumer is outside approved IPOS scope: " + block)
+        return projected
+
+    def ipos_inventory(self, repo_root: Path, *, block: str) -> dict[str, str]:
+        architecture = snapshot_architecture_context(repo_root, self)
+        rows = [(name, row) for name, row in architecture["payload"]["block_defs"].items()
+                if human_label_key(name) == human_label_key(block) and row.get("entity_kind") != "unassigned"]
+        if len(rows) != 1:
+            raise DownstreamCoherenceError("IPOS approved inventory missing or ambiguous: " + block)
+        name, row = rows[0]
+        return {"Block": name, "Function": row.get("function", ""),
+                "Inputs": row.get("inputs", ""), "Outputs": row.get("outputs", ""),
+                "_synthesis_source": "snapshot architecture profile:" + architecture["fingerprint"] + ":" + name}
+
     def ipos_descriptive_input(self, repo_root: Path, *, block: str, domain: str):
         from workflow_routing import build_ipos_functional_input
         from ipos_blocker_review import apply_descriptive_omissions
@@ -207,16 +251,18 @@ class DownstreamContract:
                    and human_label_key(value.get("approved_block", "")) == human_label_key(block)]
         if not allowed:
             raise ValueError("Descriptive owner/domain is outside the selected IPOS scope: " + block)
-        inventory = next((row for row in _read_csv(repo_root / "artifacts/stage2_mirco_arc/block_inventory.csv")[1]
-                          if human_label_key(row.get("Block", "")) == human_label_key(block)), {})
+        inventory = self.ipos_inventory(repo_root, block=block)
+        block = inventory["Block"]
         rows = [row for row in _read_csv(repo_root / TRACE_ARTIFACTS[target])[1]
                 if human_label_key(row.get("mapped_block", "")) == human_label_key(block)]
         if any(row.get("snapshot_id") != self.snapshot_id for row in rows):
             raise ValueError("Descriptive traceability is bound to a different snapshot")
         functional = build_ipos_functional_input(block, inventory, rows, domain=domain, materialized=True,
-                     provenance=("approved snapshot", "artifacts/stage2_mirco_arc/block_inventory.csv"),
+                     provenance=("approved snapshot:" + self.snapshot_id, inventory["_synthesis_source"]),
                      candidate_requirement_rows=approved_snapshot_candidate_rows(self.requirement_input, self, domain=domain),
-                     descriptive_source_records=self.descriptive_context(repo_root, block=block, domain=domain))
+                     descriptive_source_records=self.descriptive_context(repo_root, block=block, domain=domain),
+                     shared_context_records=self.shared_descriptive_context(
+                         repo_root, document="IPOS", block=block, domain=domain))
         return apply_descriptive_omissions(repo_root, snapshot_id=self.snapshot_id, functional_input=functional)
 
     def relation_endpoint_bindings(self, repo_root: Path) -> tuple[dict, ...]:
@@ -231,6 +277,88 @@ class DownstreamContract:
         if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
             raise DownstreamCoherenceError("SYSML_GOVERNED_INTERACTIONS_INVALID")
         return tuple(rows)
+
+    def synthesis_evidence(self, repo_root: Path, *, document: str, block: str = "", domain: str = "") -> dict:
+        """Enumerate the approved scope, including evidence the interpreter cannot yet use."""
+        if document not in {"SRS", "DRS", "ARS", "IPOS"} or (document == "IPOS" and not block):
+            raise ValueError("Synthesis collection requires a document and, for IPOS, an approved block")
+        architecture = snapshot_architecture_context(repo_root, self)
+        required_domain = {"DRS": "digital", "ARS": "analog"}.get(document, domain)
+        requirements = []
+        for row in self.requirement_input.rows:
+            identity = row["source_req_id"]
+            allocation = self.allocation(identity)
+            applicable = (not required_domain or target_domain(allocation["owning_target"]) == required_domain)
+            applicable = applicable and (document != "IPOS"
+                or human_label_key(allocation.get("approved_block")) == human_label_key(block))
+            requirements.append({
+                **row, "allocation": dict(allocation), "applicable": applicable,
+                "reason": "approved allocation in projection scope" if applicable else "outside approved projection scope",
+                "source": str(self.requirement_input.source_path), "snapshot_id": self.snapshot_id,
+            })
+        owners = {human_label_key(row["allocation"].get("approved_block"))
+                  for row in requirements if row["applicable"]}
+        boundary_owners = set()
+        if document in {"DRS", "ARS"}:
+            for row in architecture["payload"].get("function_decomposition_rows", []):
+                members = {human_label_key(value.strip()) for value in row["blocks_involved"].split(";")}
+                if members & owners:
+                    boundary_owners.update(members)
+        inventory = []
+        for name, definition in architecture["payload"].get("block_defs", {}).items():
+            if definition.get("entity_kind") == "unassigned":
+                continue
+            applicable = (document == "SRS" or human_label_key(name) in owners | boundary_owners)
+            if document == "IPOS":
+                applicable = applicable and human_label_key(name) == human_label_key(block)
+            inventory.append({
+                "owner": name, "statement": definition.get("function", ""),
+                "inputs": definition.get("inputs", ""), "outputs": definition.get("outputs", ""),
+                "entity_kind": approved_entity_kind(name, architecture["payload"].get("block_defs", {})),
+                "profile_classification": definition.get("classification", ""),
+                "domains": sorted({target_domain(row["allocation"]["owning_target"])
+                                   for row in requirements
+                                   if human_label_key(row["allocation"].get("approved_block")) == human_label_key(name)}),
+                "source": "snapshot architecture profile:" + architecture["fingerprint"] + ":" + name,
+                "applicable": applicable, "snapshot_id": self.snapshot_id,
+                "scope": "allocated_owner" if human_label_key(name) in owners else "approved_function_boundary",
+            })
+        shared = self.shared_descriptive_context(repo_root, document=document, block=block, domain=domain)
+        local = self.descriptive_context(repo_root, block=block, domain=domain) if document == "IPOS" else ()
+        applicable_descriptions = {json.loads(row["provenance_json"])["record"]["record_id"] for row in shared}
+        applicable_descriptions.update(row["record_id"] for row in local)
+        descriptions = resolve_governed_descriptive_context(
+            repo_root, snapshot_id=self.snapshot_id, project_id=_project_id(repo_root))
+        descriptive_scope = [{
+            "record_id": row["record_id"], "content_sha256": row["content_sha256"],
+            "statement": row["statement"], "admission_state": row["admission_state"],
+            "source_file": row.get("source_file", ""), "section": row.get("section", ""),
+            "applicable": row["record_id"] in applicable_descriptions,
+            "reason": ("approved local/shared use in projection scope" if row["record_id"] in applicable_descriptions
+                       else "no approved use at this document/block destination"),
+        } for row in descriptions]
+        return {
+            "snapshot_id": self.snapshot_id, "document": document, "block": block,
+            "architecture_fingerprint": architecture["fingerprint"],
+            "requirements": requirements, "inventory": inventory,
+            "shared_records": list(shared), "local_records": list(local),
+            "function_decomposition": list(architecture["payload"].get("function_decomposition_rows", [])),
+            "descriptive_scope": descriptive_scope,
+            **({"source_records": list(descriptions)} if document == "SRS" else {}),
+            "interactions": list(self.governed_interaction_rows(repo_root)),
+            "interfaces": list(architecture["payload"].get("interface_rows", [])),
+            "authority": "selected approved snapshot and its approved profiles; no generated text",
+        }
+
+
+def approved_entity_kind(block_name: str, block_defs: Mapping) -> str:
+    """Use the approved profile's entity kind and its established legacy concrete default."""
+    if block_name == "Unassigned":
+        return "unassigned"
+    metadata = block_defs.get(block_name, {})
+    if not isinstance(metadata, Mapping):
+        metadata = {}
+    return str(metadata.get("entity_kind") or "concrete_block").strip().lower()
 
 
 def downstream_contract_fingerprint(contract: DownstreamContract) -> str:
@@ -378,11 +506,29 @@ def resolve_sysml_materialization_scope(
             findings.append(f"SYSML_SCOPE_TARGET_CONFLICT: {name}")
         entry["ids"].add(source_id)
     materialized: set[str] = set()
+    documentary_profile = None
     for target in ("Digital IPOS", "Analog IPOS"):
         rows = _read_csv(repo_root / TRACE_ARTIFACTS[target])[1]
-        for slug in created_ipos_block_directories(repo_root, target):
+        directories = created_ipos_block_directories(repo_root, target)
+        documentary = set()
+        if any(human_label_key(slug) not in approved for slug in directories):
+            from ipos_documentation import descriptive_blocks
+            if documentary_profile is None:
+                try:
+                    documentary_profile = snapshot_architecture_context(repo_root, contract)["payload"]
+                except (DownstreamCoherenceError, KeyError) as exc:
+                    findings.append(f"SYSML_SCOPE_DOCUMENTARY_PROFILE: {exc}")
+                    documentary_profile = {}
+            domain = "digital" if target == "Digital IPOS" else "analog"
+            try:
+                documentary = {human_label_key(name) for name in descriptive_blocks(documentary_profile, domain)}
+            except ValueError as exc:
+                findings.append(f"SYSML_SCOPE_DOCUMENTARY_PROFILE: {exc}")
+        for slug in directories:
             key = human_label_key(slug)
             entry = approved.get(key)
+            if entry is None and key in documentary:
+                continue
             if key in materialized:
                 findings.append(f"SYSML_SCOPE_DUPLICATE_DOCUMENT: {slug}")
             materialized.add(key)
@@ -548,6 +694,8 @@ def snapshot_architecture_context(repo_root: Path, contract: DownstreamContract)
     try:
         snapshot = connection.execute("SELECT project_id, metadata_json FROM snapshots WHERE snapshot_id = ?",
                                       (contract.snapshot_id,)).fetchone()
+        if snapshot is None:
+            raise DownstreamCoherenceError(f"Snapshot not found: {contract.snapshot_id}")
         fingerprint = json.loads(snapshot["metadata_json"])["profiles"]["architecture"]
         rows = connection.execute(
             "SELECT * FROM profile_revisions WHERE project_id = ? AND profile_kind = ? "
@@ -569,8 +717,6 @@ def srs_catalog_from_context(inventory: list[dict[str, str]], contract: Downstre
     definitions = context["payload"].get("block_defs", {})
     entries: list[dict[str, str]] = []
     findings: list[str] = []
-    categories = {"analog": "analog", "mixed signal": "analog", "digital": "digital",
-                  "digital or system": "digital"}
     seen: set[str] = set()
     for row in inventory:
         block = str(row.get("Block") or "").strip()
@@ -590,10 +736,10 @@ def srs_catalog_from_context(inventory: list[dict[str, str]], contract: Downstre
         if any(str(value.get("entity_kind") or "").casefold() in {"interface", "group", "subsystem"}
                for value in matches):
             continue
-        classifications = {categories[normalize_human_label(value.get("classification"))]
-                           for value in matches if normalize_human_label(value.get("classification")) in categories}
-        classifications.update(categories[normalize_human_label(value.get("owning_domain"))]
-                               for _, value in allocations if normalize_human_label(value.get("owning_domain")) in categories)
+        classifications = {domain for value in matches
+                           if (domain := profile_classification_domain(value.get("classification")))}
+        classifications.update(domain for _, value in allocations
+                               if (domain := profile_classification_domain(value.get("owning_domain"))))
         functions = {str(value.get("function") or "").strip() for value in matches if value.get("function")}
         if len(classifications) != 1:
             findings.append(f"SRS_CATALOG_CLASSIFICATION_{'CONFLICT' if classifications else 'MISSING'}: {block}")
@@ -611,8 +757,7 @@ def srs_catalog_from_context(inventory: list[dict[str, str]], contract: Downstre
 def _read_csv(path: Path) -> tuple[list[str], list[dict[str, str]]]:
     if not path.exists():
         return [], []
-    with path.open("r", encoding="utf-8-sig", newline="") as handle:
-        reader = csv.DictReader(handle)
+    with csv_artifact_reader(path) as reader:
         return list(reader.fieldnames or []), [
             {key: (value or "").strip() for key, value in row.items()}
             for row in reader
@@ -1085,7 +1230,10 @@ def _primary_to_supplementary_coverage(
     return None
 
 
-def approved_generated_document_dependency_graph(repo_root: Path, snapshot_id: str | None = None, *, include_empty_edges: bool = False) -> dict[str, object]:
+def approved_generated_document_dependency_graph(
+    repo_root: Path, snapshot_id: str | None = None, *, include_empty_edges: bool = False,
+    document_levels: frozenset[str] | None = None,
+) -> dict[str, object]:
     """Return only generated-document Covers dependencies for the RM view.
 
     Architectural structure is intentionally excluded here.  SysML parsers own
@@ -1102,6 +1250,8 @@ def approved_generated_document_dependency_graph(repo_root: Path, snapshot_id: s
     }
 
     def rows_for(stage: str) -> list[dict[str, str]]:
+        if document_levels is not None and stage not in document_levels:
+            return []
         return _read_csv(matrix_paths[stage])[1] if matrix_paths[stage].exists() else []
 
     def coverage(rows: list[dict[str, str]]) -> tuple[int, int]:
@@ -1192,6 +1342,8 @@ def approved_generated_document_dependency_graph(repo_root: Path, snapshot_id: s
                 generated_doc_refs[document_name][source_id] = authored_id
     generated_document_covers: dict[str, list[str]] = {}
     for stage, document_name in (("Digital IPOS", "DRS"), ("Analog IPOS", "ARS")):
+        if document_levels is not None and stage not in document_levels:
+            continue
         document_path = repo_root / (
             "artifacts/stage6_digital_ipos/ipos_requirements_specification.md"
             if stage == "Digital IPOS"
@@ -1319,8 +1471,10 @@ def approved_generated_document_dependency_graph(repo_root: Path, snapshot_id: s
         ("Digital IPOS", "DRS", "Digital IPOS"),
         ("Analog IPOS", "ARS", "Analog IPOS"),
     ):
+        if not stage_rows[stage]:
+            continue
         created = created_ipos_block_directories(repo_root, stage)
-        if not created or not stage_rows[stage]:
+        if not created:
             continue
         group_id = stage.replace(" ", "_")
         summary_statistics = dependency_coverage(
@@ -1368,6 +1522,7 @@ def approved_generated_document_dependency_graph(repo_root: Path, snapshot_id: s
     created_by_stage = {
         stage: created_ipos_block_directories(repo_root, stage)
         for stage in ("Digital IPOS", "Analog IPOS")
+        if document_levels is None or stage in document_levels
     }
 
     def direct_target(stage: str, row: dict[str, str]) -> str | None:
@@ -1589,7 +1744,11 @@ def _check_ipos_descriptive_policy(
     ipos_block: str | None = None,
 ) -> list[str]:
     """Apply the shared descriptive policy as part of central coherence validation."""
+    from ipos_documentation import descriptive_blocks, validate_documentary_output
+    from snapshot_publication import spec_publication_findings
+
     findings: list[str] = []
+    profile = snapshot_architecture_context(repo_root, contract)["payload"]
     _inventory_fields, inventory_rows = _read_csv(repo_root / "artifacts/stage2_mirco_arc/block_inventory.csv")
     inventory_by_block = {
         canonical_human_label(row.get("Block")): row
@@ -1608,7 +1767,15 @@ def _check_ipos_descriptive_policy(
             for row in rows
             if row.get("mapped_block") or row.get("owning_block")
         }
-        for block_dir in created_ipos_block_directories(repo_root, stage).values():
+        documentary = descriptive_blocks(profile, kind)
+        expected_blocks.update(documentary)
+        block_directories = created_ipos_block_directories(repo_root, stage)
+        for name in documentary:
+            if ipos_block and _ipos_block_slug(ipos_block) != _ipos_block_slug(name):
+                continue
+            if not any(path.name == _ipos_block_slug(name) for path in block_directories.values()):
+                findings.append(f"IPOS_DOCUMENTARY_BLOCK_MISSING: {name}")
+        for block_dir in block_directories.values():
             if ipos_block and _ipos_block_slug(ipos_block) != block_dir.name:
                 continue
             block_name = next(
@@ -1619,6 +1786,13 @@ def _check_ipos_descriptive_policy(
             audit_path = block_dir / "descriptive_summary_audit.csv"
             if markdown_path is None:
                 findings.append(f"{stage.upper().replace(' ', '_')}_DESCRIPTIVE_MARKDOWN_MISSING: {block_dir.name}")
+                continue
+            if block_name in documentary:
+                findings.extend(f"{block_name}: {finding}" for finding in validate_documentary_output(
+                    profile, block_name, kind, markdown_path, snapshot_id=contract.snapshot_id))
+                findings.extend(spec_publication_findings(
+                    repo_root, contract.snapshot_id, markdown_path, markdown_path.with_suffix(".docx"),
+                    "IPOS", block=block_name, domain=kind))
                 continue
             block_rows = [
                 row for row in rows
@@ -1634,6 +1808,8 @@ def _check_ipos_descriptive_policy(
                 provenance=("approved snapshot", "artifacts/stage2_mirco_arc/block_inventory.csv"),
                 candidate_requirement_rows=candidate_rows,
                 descriptive_source_records=contract.descriptive_context(repo_root, block=block_name, domain=kind),
+                shared_context_records=contract.shared_descriptive_context(
+                    repo_root, document="IPOS", block=block_name, domain=kind),
             )
             from ipos_blocker_review import apply_descriptive_omissions
             functional_input = apply_descriptive_omissions(repo_root, snapshot_id=contract.snapshot_id, functional_input=functional_input)
@@ -1694,13 +1870,13 @@ def classify_descriptive_findings(findings: Iterable[str]) -> dict:
     return {"hard_findings": hard, "residuals": residuals}
 
 
-def _check_ipos_cross_document_description_reuse(repo_root: Path) -> list[str]:
+def _check_ipos_cross_document_description_reuse(repo_root: Path, contract: DownstreamContract | None = None) -> list[str]:
     """Reject repeated IPOS scope prose unless audit evidence is independently local."""
     findings: list[str] = []
     candidates: list[tuple[str, str, set[str]]] = []
     for stage in ("Digital IPOS", "Analog IPOS"):
         root = repo_root / ("artifacts/stage6_digital_ipos/blocks" if stage == "Digital IPOS" else "artifacts/stage7_analog_ipos/blocks")
-        for block_dir in created_ipos_block_directories(repo_root, stage).values():
+        for block_name, block_dir in created_ipos_block_directories(repo_root, stage).items():
             markdown = next(block_dir.glob("*.md"), None)
             audit = block_dir / "descriptive_summary_audit.csv"
             if markdown is None or not audit.exists():
@@ -1712,15 +1888,30 @@ def _check_ipos_cross_document_description_reuse(repo_root: Path) -> list[str]:
             )
             if not match:
                 continue
-            scope = re.sub(r"[^a-z0-9 ]+", " ", match.group(0).casefold())
-            scope = re.sub(r"\b(?:the|local|scope|covers|approved|function|accepting|and|producing)\b", " ", scope)
-            scope = re.sub(r"\s+", " ", scope).strip()
-            with audit.open("r", encoding="utf-8", newline="") as handle:
-                audit_rows = list(csv.DictReader(handle))
+            scope_text = match.group(0)
+            with csv_artifact_reader(audit) as reader:
+                audit_rows = list(reader)
             evidence = {
                 item.strip() for row in audit_rows if row.get("decision") == "selected"
                 for item in (row.get("supporting_requirement_evidence_ids") or "").split(";") if item.strip()
             }
+            if contract is not None:
+                selected_ids = {row.get("source_record_id") for row in audit_rows if row.get("decision") == "selected"}
+                removed_shared = False
+                for shared in contract.shared_descriptive_context(
+                    repo_root, document="IPOS", block=block_name,
+                    domain="digital" if stage == "Digital IPOS" else "analog",
+                ):
+                    if shared["role"] != "context" or "source-context:" + shared["record_id"] not in selected_ids:
+                        continue
+                    pattern = r"\s+".join(re.escape(part) for part in shared["statement"].split())
+                    scope_text, count = re.subn(pattern, "", scope_text)
+                    removed_shared = removed_shared or bool(count)
+                if removed_shared and not any(character.isalnum() for character in scope_text.split("\n", 1)[-1]):
+                    continue
+            scope = re.sub(r"[^a-z0-9 ]+", " ", scope_text.casefold())
+            scope = re.sub(r"\b(?:the|local|scope|covers|approved|function|accepting|and|producing)\b", " ", scope)
+            scope = re.sub(r"\s+", " ", scope).strip()
             candidates.append((f"{stage}:{block_dir.name}", scope, evidence))
     for index, (left_name, left_scope, left_evidence) in enumerate(candidates):
         for right_name, right_scope, right_evidence in candidates[index + 1:]:
@@ -2303,19 +2494,24 @@ def validate_generated_drs(repo_root: Path, snapshot_id: str) -> dict[str, Any]:
     result = validate_generation_inputs(repo_root, snapshot_id)
     contract = resolve_downstream_contract(repo_root, snapshot_id)
     findings = result["findings"]
-    findings.extend(_check_srs_artifact_coherence(repo_root, contract, contract.expected))
     path = repo_root / TRACE_ARTIFACTS["DRS"]
     fields, rows = _read_csv(path)
     if not path.exists():
         findings.append(f"DRS_TRACE_MISSING: {TRACE_ARTIFACTS['DRS'].as_posix()}")
     else:
         findings.extend(_check_trace_artifact("DRS", path, rows, fields, snapshot_id, contract.expected))
-    findings.extend(f"DRS_CONTRACT: {finding}" for finding in validate_drs_document_contract(repo_root))
+    findings.extend(f"DRS_CONTRACT: {finding}" for finding in validate_drs_document_contract(
+        repo_root, snapshot_id=contract.snapshot_id))
     from run_drs_gen_spec_agent import validate_drs_descriptive_artifacts
-    findings.extend(f"DRS: {finding}" for finding in validate_drs_descriptive_artifacts(repo_root))
+    findings.extend(f"DRS: {finding}" for finding in validate_drs_descriptive_artifacts(
+        repo_root, snapshot_id=contract.snapshot_id))
+    from workflow_routing import validate_shared_descriptive_artifacts
+    findings.extend(f"DRS_SHARED: {finding}" for finding in validate_shared_descriptive_artifacts(
+        repo_root, repo_root / "artifacts/stage5_drs/digital_requirements_specification.md",
+        document="DRS", snapshot_id=contract.snapshot_id))
     findings.extend(validate_document_author_fields(repo_root / "artifacts/stage5_drs/digital_requirements_specification.md"))
     result.update({
-        "validation_scope": "generated_drs_and_srs_dependency",
+        "validation_scope": "generated_drs",
         "finding_count": len(findings),
         "decision": "PASS" if not findings else "BLOCK_DOWNSTREAM",
         "generation_allowed": not findings,
@@ -2323,6 +2519,9 @@ def validate_generated_drs(repo_root: Path, snapshot_id: str) -> dict[str, Any]:
     return result
 
 
+@reuse_snapshot_row_validation
+@reuse_embedded_contract_parsing
+@reuse_sysml_descriptive_models()
 def validate(
     repo_root: Path,
     snapshot_id: str | None = None,
@@ -2339,10 +2538,16 @@ def validate(
     selected_snapshot_id = contract.snapshot_id
     expected = contract.expected
     sysml_scope = resolve_sysml_materialization_scope(repo_root, contract=contract)
+    readiness_binding_before_core = None
+    if (check_readiness and not ipos_kind
+            and (repo_root / "artifacts/validation/final_readiness.json").is_file()
+            and _has_governed_readiness_manifest(sysml_scope)):
+        readiness_binding_before_core = readiness_input_binding(repo_root, contract, sysml_scope)
     findings = _check_snapshot_and_allocations(repo_root, selected_snapshot_id, requirement_input)
     findings.extend(_check_ledger(repo_root, selected_snapshot_id, expected))
     findings.extend(_check_srs_artifact_coherence(repo_root, contract, expected))
-    findings.extend(f"DRS_CONTRACT: {finding}" for finding in validate_drs_document_contract(repo_root))
+    findings.extend(f"DRS_CONTRACT: {finding}" for finding in validate_drs_document_contract(
+        repo_root, snapshot_id=contract.snapshot_id))
     from run_drs_gen_spec_agent import validate_drs_descriptive_artifacts
     from stage1_descriptive_evidence import extract_stage1_descriptive_evidence, validate_stage1_descriptive_records
     from workflow_routing import validate_srs_system_overview
@@ -2357,10 +2562,21 @@ def validate(
     findings.extend(
         f"SRS_OVERVIEW: {finding}"
         for finding in validate_srs_system_overview(
-            repo_root / "artifacts/stage3_srs/system_requirements_specification.md"
+            repo_root / "artifacts/stage3_srs/system_requirements_specification.md",
+            repo_root=repo_root, snapshot_id=contract.snapshot_id,
         )
     )
-    findings.extend(f"DRS: {finding}" for finding in validate_drs_descriptive_artifacts(repo_root))
+    findings.extend(f"DRS: {finding}" for finding in validate_drs_descriptive_artifacts(
+        repo_root, snapshot_id=contract.snapshot_id))
+    from workflow_routing import validate_shared_descriptive_artifacts
+    for document, stage, filename in (
+        ("SRS", "stage3_srs", "system_requirements_specification.md"),
+        ("DRS", "stage5_drs", "digital_requirements_specification.md"),
+        ("ARS", "stage4_ars", "analog_requirements_specification.md"),
+    ):
+        findings.extend(f"{document}_SHARED: {finding}" for finding in validate_shared_descriptive_artifacts(
+            repo_root, repo_root / "artifacts" / stage / filename,
+            document=document, snapshot_id=contract.snapshot_id))
     spec_documents = [
         repo_root / f"artifacts/{stage}/{filename}"
         for stage, filename in (
@@ -2374,6 +2590,12 @@ def validate(
     for markdown_path in spec_documents:
         findings.extend(validate_document_author_fields(markdown_path))
     findings.extend(_check_sysml_requirement_coverage(repo_root, contract, expected, sysml_scope))
+    from snapshot_manager import SnapshotError
+    from snapshot_publication import validate_sysml_publication
+    try:
+        validate_sysml_publication(repo_root, selected_snapshot_id, sysml_scope)
+    except (SnapshotError, ValueError, OSError, KeyError) as exc:
+        findings.append(f"SYSML_PUBLICATION: {exc}")
     artifact_summary: dict[str, dict[str, Any]] = {}
     for stage, relative in TRACE_ARTIFACTS.items():
         path = repo_root / relative
@@ -2398,7 +2620,7 @@ def validate(
                 findings.extend(_check_ipos_authored_requirement_format(repo_root, stage, rows))
     findings.extend(_check_generator_inference(repo_root))
     findings.extend(_check_ipos_descriptive_policy(repo_root, contract, ipos_kind, ipos_block))
-    findings.extend(_check_ipos_cross_document_description_reuse(repo_root))
+    findings.extend(_check_ipos_cross_document_description_reuse(repo_root, contract))
     function_coverage_findings, function_coverage_summary = _check_approved_function_coverage(repo_root, contract)
     findings.extend(function_coverage_findings)
     source_port_findings, source_port_summary = _check_ipos_source_port_coverage(repo_root)
@@ -2411,12 +2633,10 @@ def validate(
         findings.extend(relation_report["findings"])
         sysml_summary["relations"] = relation_report
     findings.extend(check_sysml_governed_overviews(repo_root, contract, sysml_scope))
-    if check_readiness:
-        findings.extend(check_sysml_readiness_declarations(repo_root, contract, sysml_scope))
     sysml_summary["ipos_source_port_coverage"] = source_port_summary
     classified = classify_descriptive_findings(findings)
-    findings = classified["hard_findings"]
-    return {
+    core_findings = classified["hard_findings"]
+    result = {
         "validator": "validate_downstream_coherence",
         "mode": "read_only_local_deterministic",
         "project_id": project_id,
@@ -2435,11 +2655,30 @@ def validate(
         "sysml": sysml_summary,
         "residuals": classified["residuals"],
         "readiness_status": "NOT_ASSESSED",
-        "finding_count": len(findings),
-        "findings": findings,
-        "decision": "PASS" if not findings else "BLOCK_DOWNSTREAM",
-        "generation_allowed": not findings,
+        "finding_count": len(core_findings),
+        "findings": core_findings,
+        "decision": "PASS" if not core_findings else "BLOCK_DOWNSTREAM",
+        "generation_allowed": not core_findings,
     }
+    if check_readiness:
+        with timed_step("central validator: readiness declaration verification"):
+            if readiness_binding_before_core is None:
+                # Scoped checks and reports created mid-run cannot use the core result.
+                readiness = check_sysml_readiness_declarations(repo_root, contract, sysml_scope)
+            else:
+                fresh_contract = resolve_downstream_contract(repo_root, selected_snapshot_id)
+                fresh_scope = resolve_sysml_materialization_scope(repo_root, contract=fresh_contract)
+                readiness = _check_sysml_readiness_declarations(
+                    repo_root, fresh_contract, fresh_scope,
+                    lambda: _assess_readiness_from_coherence(repo_root, fresh_contract, fresh_scope, result),
+                    binding_before_core=readiness_binding_before_core,
+                )
+        if readiness:
+            classified = classify_descriptive_findings([*findings, *readiness])
+            hard = classified["hard_findings"]
+            result.update(residuals=classified["residuals"], finding_count=len(hard), findings=hard,
+                          decision="PASS" if not hard else "BLOCK_DOWNSTREAM", generation_allowed=not hard)
+    return result
 
 
 READINESS_POLICY_VERSION = "governed-final-readiness-v2"
@@ -2460,11 +2699,30 @@ def check_sysml_governed_overviews(repo_root: Path, contract, scope) -> list[str
         if not block.path.exists():
             continue
         domain = "digital" if block.target == "Digital IPOS" else "analog"
-        model = resolve_sysml_descriptive_model(repo_root, contract, block=block.name, domain=domain)
+        model = resolve_sysml_descriptive_model(repo_root, contract, block=block.name, domain=domain, verify_audit=True)
         expected = {role: " ".join(" ".join(entry.split()) for entry in entries).replace("*/", "* /")
                     for role, entries in model["sections"].items() if entries}
-        actual = re.findall(r"doc /\* governedOverview:([^|\s]+) \| (.*?) \*/;", block.path.read_text(encoding="utf-8"), re.S)
-        if dict(actual) != expected or len(actual) != len(expected):
+        source = block.path.read_text(encoding="utf-8")
+        fragments = re.findall(
+            r"doc /\* governedOverview:([^|\s]+)(?: part=([1-9]\d*)/([1-9]\d*))? \|\s+(.*?)\s+\*/;",
+            source, re.S,
+        )
+        by_role = {}
+        for role, number, total, text in fragments:
+            by_role.setdefault(role, []).append((number, total, " ".join(text.split())))
+        valid_parts = len(fragments) == len(re.findall(r"doc /\* governedOverview:", source))
+        actual = {}
+        for role, parts in by_role.items():
+            if len(parts) == 1 and not parts[0][0]:
+                actual[role] = parts[0][2]
+                continue
+            if len(parts) < 2 or any(
+                number != str(index) or total != str(len(parts))
+                for index, (number, total, _text) in enumerate(parts, 1)
+            ):
+                valid_parts = False
+            actual[role] = " ".join(text for _number, _total, text in parts)
+        if not valid_parts or actual != expected:
             findings.append("SYSML_GOVERNED_DESCRIPTION_CHANGED:" + block.name)
         if manifest.get("descriptive_models", {}).get(block.name) != model:
             findings.append("SYSML_GOVERNED_DESCRIPTION_AUDIT_CHANGED:" + block.name)
@@ -2513,14 +2771,21 @@ def interface_readiness_findings(port: dict, source_records: Iterable[dict]) -> 
 
 def readiness_input_binding(repo_root: Path, contract, scope) -> dict:
     from readiness_checklist import checklist_fingerprint
+    from spec_document_contract import IPOS_TEMPLATE
 
-    paths = set()
+    paths = {repo_root / IPOS_TEMPLATE}
+    stage1_index = repo_root / "artifacts/stage1_requirements/ocr_extracts/index.csv"
+    paths.add(stage1_index)
+    if stage1_index.exists():
+        paths.update(path for path in stage1_index.parent.glob("*.txt") if path.is_file())
     for stage in TRACE_ARTIFACTS:
         paths.add(repo_root / TRACE_ARTIFACTS[stage])
         for directory in created_ipos_block_directories(repo_root, stage).values() if stage in {"Digital IPOS", "Analog IPOS"} else ():
             paths.update(path for path in directory.iterdir() if path.is_file() and path.suffix in {".md", ".docx", ".csv", ".json"})
     paths.update(repo_root / "artifacts/stage2_mirco_arc" / name for name in
                  ("block_inventory.csv", "source_port_catalog.csv", "interaction_matrix.csv"))
+    paths.update((repo_root / TRACE_ARTIFACTS[stage]).parent / "descriptive_writing_quality.json"
+                 for stage in ("SRS", "DRS"))
     review_root = repo_root / "artifacts/orchestrator"
     if review_root.exists():
         paths.update(path for path in review_root.rglob("*") if path.is_file()
@@ -2538,7 +2803,8 @@ def readiness_input_binding(repo_root: Path, contract, scope) -> dict:
     return {"snapshot_id": contract.snapshot_id, "contract_fingerprint": downstream_contract_fingerprint(contract),
             "policy_version": READINESS_POLICY_VERSION, "checklist_fingerprint": checklist_fingerprint(),
             "assessor_implementations": {name: hashlib.sha256(Path(__file__).with_name(name).read_bytes()).hexdigest()
-                         for name in ("readiness_checklist.py", "validate_downstream_coherence.py", "sysml_generation_service.py", "sysml_relations.py")},
+                         for name in ("readiness_checklist.py", "validate_downstream_coherence.py", "sysml_generation_service.py",
+                                      "sysml_projection_cache.py", "sysml_relations.py")},
             "relation_inventory_fingerprint": scope.relation_inventory.fingerprint if scope.relation_inventory else "MISSING",
             "model_bodies": bodies, "inputs": inputs}
 
@@ -2585,16 +2851,57 @@ def _readiness_check(result, reason, references):
             "Reason": reason, "Readiness impact": "blocking", "Evidence references": list(references) if result else []}
 
 
-def assess_final_readiness(repo_root: Path, snapshot_id: str) -> dict:
-    from sysml_generation_service import resolve_sysml_descriptive_model
-    from ipos_blocker_review import read_blocker_review, review_paths
+def document_writing_residuals(repo_root: Path, stage: str) -> list[dict]:
+    root = (repo_root / TRACE_ARTIFACTS[stage]).parent
+    markdown = root / ("system_requirements_specification.md" if stage == "SRS"
+                       else "digital_requirements_specification.md")
+    return artifact_writing_residuals(repo_root, markdown, stage)
 
+
+def artifact_writing_residuals(repo_root: Path, markdown: Path, document: str) -> list[dict]:
+    root = markdown.parent
+    report_path = root / "descriptive_writing_quality.json"
+    if not report_path.exists():
+        return []
+    try:
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+        if (report["document"] != document or report["authority"] is not False
+               or report["markdown_sha256"] != hashlib.sha256(markdown.read_bytes()).hexdigest()
+               or not isinstance(report["gaps"], list)):
+            raise ValueError("writing assessment does not bind the current artifact")
+        if report.get("docx_sha256") is not None and report["docx_sha256"] != hashlib.sha256(
+                markdown.with_suffix(".docx").read_bytes()).hexdigest():
+            raise ValueError("writing assessment does not bind the current DOCX")
+        gaps = list(report["gaps"])
+        if report.get("status") == "NOT_ASSESSED" and not gaps:
+            gaps.append({"reason": "Document writing obligations remain unchecked"})
+        return [{**gap, "kind": "projection_gap", "document": document,
+                "authority": False, "readiness_impact": "requires_assessment",
+                "evidence": report_path.relative_to(repo_root).as_posix()} for gap in gaps]
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        return [{"kind": "projection_gap", "document": document, "authority": False,
+                "reason": "writing assessment unavailable: " + str(error),
+                "readiness_impact": "requires_assessment"}]
+
+
+@reuse_snapshot_row_validation
+@reuse_embedded_contract_parsing
+@reuse_sysml_descriptive_models()
+def assess_final_readiness(repo_root: Path, snapshot_id: str) -> dict:
     contract = resolve_downstream_contract(repo_root, snapshot_id)
     scope = resolve_sysml_materialization_scope(repo_root, contract=contract)
     try:
-        coherence = validate(repo_root, snapshot_id, check_readiness=False)
+        with timed_step("readiness assessment: downstream coherence"):
+            coherence = validate(repo_root, snapshot_id, check_readiness=False)
     except (ApprovedResolverError, DownstreamCoherenceError, OSError, ValueError, KeyError) as error:
         coherence = {"decision": "BLOCK_DOWNSTREAM", "findings": ["READINESS_COHERENCE_UNAVAILABLE:" + str(error)]}
+    return _assess_readiness_from_coherence(repo_root, contract, scope, coherence)
+
+
+def _assess_readiness_from_coherence(repo_root: Path, contract, scope, coherence: Mapping[str, Any]) -> dict:
+    from sysml_generation_service import resolve_sysml_descriptive_model
+    from ipos_blocker_review import read_blocker_review, review_paths
+
     ports = _read_csv(repo_root / "artifacts/stage2_mirco_arc/source_port_catalog.csv")[1]
     manifest_data = json.loads(scope.manifest_path.read_text(encoding="utf-8")) if scope.manifest_path.exists() else {}
     models = {}
@@ -2602,10 +2909,15 @@ def assess_final_readiness(repo_root: Path, snapshot_id: str) -> dict:
         domain = "digital" if block.target == "Digital IPOS" else "analog"
         findings = [*scope.findings, *coherence["findings"]]
         try:
-            descriptive = resolve_sysml_descriptive_model(repo_root, contract, block=block.name, domain=domain)
+            descriptive = resolve_sysml_descriptive_model(
+                repo_root, contract, block=block.name, domain=domain, readiness_only=True)
         except (ApprovedResolverError, DownstreamCoherenceError, OSError, ValueError, KeyError) as error:
             findings.append("governed_descriptive_model_unavailable:" + str(error))
             descriptive = {"sections": {"functionality": [], "scope": []}, "residuals": []}
+        ipos_root = (repo_root / TRACE_ARTIFACTS[block.target]).parent
+        ipos_markdown = ipos_root / "blocks" / _ipos_block_slug(block.name) / (
+            domain + "_ipos_" + _ipos_block_slug(block.name) + ".md")
+        descriptive["residuals"].extend(artifact_writing_residuals(repo_root, ipos_markdown, "IPOS"))
         if any(residual.get("kind") == "function_description_gap" and
                f": {block.target}: {_ipos_block_slug(block.name)}:" in residual.get("finding", "")
                for residual in coherence.get("residuals", [])):
@@ -2634,7 +2946,7 @@ def assess_final_readiness(repo_root: Path, snapshot_id: str) -> dict:
         workbook, manifest, _companion = review_paths(repo_root, block.name)
         if manifest.exists():
             try:
-                review = read_blocker_review(repo_root, snapshot_id=snapshot_id, block=block.name, require_saved=False)
+                review = read_blocker_review(repo_root, snapshot_id=contract.snapshot_id, block=block.name, require_saved=False)
                 if review["future_source_updates"]:
                     findings.append("source_spec_update_residual")
                 if review["notes"] and any(value.get("kind") == "projection_gap" for value in descriptive["residuals"]):
@@ -2672,10 +2984,17 @@ def assess_final_readiness(repo_root: Path, snapshot_id: str) -> dict:
     for path in (scope.system_path, scope.digital_path, scope.shared_path):
         if not path.resolve().is_relative_to((repo_root / "artifacts/stage2_mirco_arc/sysml").resolve()):
             continue
+        stage = "SRS" if path == scope.system_path else "DRS" if path == scope.digital_path else None
+        residuals = document_writing_residuals(repo_root, stage) if stage else []
+        checks = {"consistency.snapshot": _readiness_check(not scope.findings and coherence["decision"] == "PASS",
+                  "Central snapshot and coherence validation applies to this structural model.", ["snapshot:" + contract.snapshot_id])}
+        findings = [] if dependencies_ready else ["implementation_scope_or_dependency_not_ready"]
+        if residuals:
+            checks["residual.material"] = _readiness_check(False, "Document synthesis residuals require assessment for this hierarchy target.",
+                                                          [value.get("evidence", stage) for value in residuals])
+            findings.append("descriptive_residual_requires_resolution")
         models[path.relative_to(repo_root).as_posix()] = _readiness_model_result(
-            {"consistency.snapshot": _readiness_check(not scope.findings and coherence["decision"] == "PASS",
-                                                      "Central snapshot and coherence validation applies to this structural model.", ["snapshot:" + contract.snapshot_id])},
-            [] if dependencies_ready else ["implementation_scope_or_dependency_not_ready"], [], list(models))
+            checks, findings, residuals, list(models))
         models[path.relative_to(repo_root).as_posix()].update({"block_name": path.stem, "model_role": "structural"})
     all_models_ready = bool(models) and all(value["status"] == "READY" for value in models.values())
     from sysml_relations import signal_description_projection, validate_serialized_relations
@@ -2697,10 +3016,16 @@ def readiness_model_report_path(repo_root: Path, model: str) -> Path:
 
 
 def write_readiness_reports(repo_root: Path, assessment: dict) -> None:
+    with timed_step("readiness writer: independent assessment verification"):
+        if assess_final_readiness(repo_root, assessment["binding"]["snapshot_id"]) != assessment:
+            raise ValueError("Cannot write stale or inconsistent readiness reports")
+    with timed_step("readiness writer: report serialization"):
+        _serialize_readiness_reports(repo_root, assessment)
+
+
+def _serialize_readiness_reports(repo_root: Path, assessment: dict) -> None:
     from report_generation_service import write_readiness_workbooks
 
-    if assess_final_readiness(repo_root, assessment["binding"]["snapshot_id"]) != assessment:
-        raise ValueError("Cannot write stale or inconsistent readiness reports")
     reports = {}
     for key, model in assessment["models"].items():
         report = {"validator": "validate_downstream_coherence", "authority": False,
@@ -2710,8 +3035,9 @@ def write_readiness_reports(repo_root: Path, assessment: dict) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         reports[path] = report
-    write_readiness_summary(repo_root, assessment)
-    write_readiness_workbooks(repo_root / "artifacts/validation/readiness_checklists", readiness_summary(assessment), reports)
+    summary = readiness_summary(assessment)
+    _write_readiness_summary(repo_root, summary)
+    write_readiness_workbooks(repo_root / "artifacts/validation/readiness_checklists", summary, reports)
     if assessment.get("relation_report"):
         from report_generation_service import write_relation_reports
         write_relation_reports(repo_root / "artifacts/validation/sysml_relations", assessment["relation_report"], assessment["relation_inventory"])
@@ -2741,13 +3067,16 @@ def readiness_summary(assessment: dict) -> dict:
 
 
 def write_readiness_summary(repo_root: Path, assessment: dict) -> None:
-    summary = readiness_summary(assessment)
+    _write_readiness_summary(repo_root, readiness_summary(assessment))
+
+
+def _write_readiness_summary(repo_root: Path, summary: dict) -> None:
     directory = repo_root / "artifacts/validation/readiness_checklists"
     directory.mkdir(parents=True, exist_ok=True)
     (directory / "readiness_summary.json").write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     lines = ["# Official SysML Readiness Summary", "",
-             "Assessment snapshot: `" + assessment["binding"]["snapshot_id"] + "`", "",
-             "Overall implementation readiness: **" + assessment["status"] + "**. Publication status: **" + assessment["publication_status"] + "**.", "",
+             "Assessment snapshot: `" + summary["binding"]["snapshot_id"] + "`", "",
+             "Overall implementation readiness: **" + summary["status"] + "**. Publication status: **" + summary["publication_status"] + "**.", "",
              "These are non-authoritative derived reports, not source approval or production certification. Report-only assessment does not regenerate or stamp SysML. Existing stickers may differ from this assessment.", "",
              "Checklist reference to be satisfied for every hierarchy-level model and block: [readiness_checklist.xlsx](../../../config/readiness_checklist.xlsx).", "",
              summary["checklist_reference"]["editing"], "",
@@ -2768,20 +3097,35 @@ def write_readiness_summary(repo_root: Path, assessment: dict) -> None:
 
 
 def check_sysml_readiness_declarations(repo_root: Path, contract, scope) -> list[str]:
+    return _check_sysml_readiness_declarations(
+        repo_root, contract, scope, lambda: assess_final_readiness(repo_root, contract.snapshot_id),
+    )
+
+
+def _has_governed_readiness_manifest(scope: SysMLMaterializationScope) -> bool:
     if not scope.manifest_path.exists():
-        return []
+        return False
     manifest = json.loads(scope.manifest_path.read_text(encoding="utf-8"))
-    if manifest.get("descriptive_model_version") != "governed-ipos-shared-v1":
-        return []
+    return manifest.get("descriptive_model_version") == "governed-ipos-shared-v1"
+
+
+def _check_sysml_readiness_declarations(repo_root: Path, contract, scope,
+                                      assess: Callable[[], dict], *,
+                                      binding_before_core: dict | None = None) -> list[str]:
+    if not _has_governed_readiness_manifest(scope):
+        return ["SYSML_READINESS_ASSESSMENT_STALE"] if binding_before_core is not None else []
     report_path = repo_root / "artifacts/validation/final_readiness.json"
     report = json.loads(report_path.read_text(encoding="utf-8")) if report_path.exists() else None
     binding = readiness_input_binding(repo_root, contract, scope)
-    fresh = json.loads(json.dumps(assess_final_readiness(repo_root, contract.snapshot_id))) if report and report.get("binding") == binding else None
+    inputs_changed = binding_before_core is not None and binding_before_core != binding
+    fresh = json.loads(json.dumps(assess())) if report and report.get("binding") == binding and not inputs_changed else None
     findings = []
-    if report and report.get("binding") != binding:
+    if inputs_changed or (binding_before_core is not None and not report) or (report and report.get("binding") != binding):
         findings.append("SYSML_READINESS_ASSESSMENT_STALE")
     if fresh is not None and report != fresh:
         findings.append("SYSML_READINESS_ASSESSMENT_CHANGED")
+    if fresh is not None and fresh.get("binding") != binding:
+        findings.append("SYSML_READINESS_ASSESSMENT_STALE")
     for path in (scope.system_path, scope.digital_path, scope.shared_path, *(block.path for block in scope.blocks)):
         if not path.exists():
             continue
@@ -2812,8 +3156,9 @@ def stamp_final_readiness(repo_root: Path, assessment: dict) -> None:
     contract = resolve_downstream_contract(repo_root, assessment["binding"]["snapshot_id"])
     scope = resolve_sysml_materialization_scope(repo_root, contract=contract).require_valid()
     binding = readiness_input_binding(repo_root, contract, scope)
-    if binding != assessment["binding"] or assess_final_readiness(repo_root, contract.snapshot_id) != assessment:
+    if binding != assessment["binding"]:
         raise ValueError("Final readiness assessment is stale or inconsistent")
+    # The report writer independently recomputes and compares the assessment before writing.
     write_readiness_reports(repo_root, assessment)
     manifest = json.loads(scope.manifest_path.read_text(encoding="utf-8"))
     for path in (scope.system_path, scope.digital_path, scope.shared_path, *(block.path for block in scope.blocks)):

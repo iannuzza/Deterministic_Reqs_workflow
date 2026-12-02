@@ -1,5 +1,26 @@
 # SRS Generation Template Prompt
 
+```yaml srs-document-contract
+version: 1
+document_type: SRS
+system_overview_summary: deterministic_source_bound_prose_v1
+subsystem_summary: deterministic_source_bound_prose_v1
+descriptive_synthesis:
+  version: 1
+  abstraction: system
+  obligations: [semantic_fidelity, section_roles, supported_function_coverage, essential_qualifications, nonduplication, bounded_synthesis]
+  sections:
+    "3.1": {roles: [purpose], required: true}
+    "3.2": {roles: [main_functions], required: true}
+    "3.3": {roles: [organization], required: true}
+    "3.4": {roles: [boundaries, interaction, context], required: true}
+    "3.5": {roles: [behavior, restriction], required: true}
+  detail_roles: [configuration, procedure, implementation]
+  literal_policy: preserve_authorized_use_without_synthesis_credit
+  gap_policy: existing_descriptive_residuals
+  context_placement: semantic_system_overview_v1
+```
+
 Use this template to generate a project-specific SRS (System Requirements Specification) document for a mixed-signal device after micro-architectural analysis is completed.
 
 ## Objective
@@ -54,6 +75,7 @@ If any required artifact is missing, report it under an explicit "Missing Inputs
 13. Page formatting parity (template-aligned):
 	- Mirror the same document-control presentation style used by the template for navigation and control tables.
 	- Keep heading hierarchy, section titling style, and table caption/number style consistent across the document.
+	- Leave a blank line before every subsection heading in Markdown and equivalent space before it in DOCX.
 	- Use consistent table column naming and ordering conventions for similar table types.
 14. Category Convention:
 	- Render `2.5 Category Convention` with the same four literal definitions and order as the DRS `2.1 Conventions` section: Comment, Definition, Assumption, Requirement.
@@ -134,10 +156,24 @@ Render this section with the shared four literal definitions used by DRS `2.1 Co
 
 ## 3. System Overview
 
+Before 3.1, introduce the system as a whole in brief reviewed prose: complementary
+analog/digital responsibilities, the measurement-to-result flow, external host
+interaction and source-supported external sensing. Keep it at top-system level,
+not a repeated block catalog, register description or new normative requirement.
+Use `config/srs_system_overview_summary.json` through the same reviewed,
+source-bound presentation mechanism as section 5. Verify the accepted paragraph
+hash, selected snapshot, architecture fingerprint, applicable owners and existing
+SRS source excerpts; stale or changed bindings fail explicitly. Keep project
+prose and names in reviewed project data, never in reusable generation code.
+Preserve modality, operating conditions, source authority and sections 3.1-3.7.
+
 Use the shared deterministic fact-to-prose core and the explicit SRS system/architecture profile for supported constructions. Aggregate compatible factual relationships only; retain modal strength, polarity, alternatives, conditions, mode and functional qualifiers. Record all contributors and unsupported projection gaps in the descriptive audit, never in the technical prose. Check selected facts against final Markdown and DOCX independently. Do not use an LLM or infer authority from vocabulary; identity, interface and scope projections retain their existing scoped rules.
 
 ### 3.1 General System Description
 Describe the product or system itself and its explicitly supported application role; do not describe the purpose of this document. Use natural system-level prose and do not infer an application role.
+Supported identity and macro-purpose meanings may be projected from an existing
+approved SRS `context` use. Preserve its exact excerpt binding and provenance;
+do not admit a source that is authorized only for another document.
 
 ### 3.2 Main System Capabilities
 Summarize top-level capabilities only. Exclude implementation detail, registers, signals, data-name lists, block-local descriptions, and copied normative requirement text.
@@ -151,8 +187,22 @@ Explain the system boundary and supported external or cross-domain interface rol
 ### 3.5 Operating Concept
 Explain the system role of supported operating modes and transitions. Mode names alone are not an operating concept; do not promote block-local states.
 
+The explicit SRS review destination for this section is `operating_concept`.
+Under `semantic_system_overview_v1`, an existing approved SRS `context` use
+also permits supported system-level behavior and restrictions from its exact
+source-bound excerpt to be projected here. This is section placement within
+the already authorized SRS consumer, not a new source approval, ownership
+assignment or cross-document permission. Preserve complete source-mode
+configuration dependencies, modal strength, alternatives and exceptions.
+Remove relocated meanings from 3.4 rather than duplicating them. Keep boundary
+and interface context in 3.4, and leave normative data and section 3.6 unchanged.
+
 ### 3.6 Power, Clock, and Reset Overview
 Describe only safe top-level power, clock, and reset structure supported by clean evidence. Keep unsupported facets as narrow technical gaps; do not infer behavior from route or signal presence.
+Before the power-domain table, explain the documented domain types and control
+responsibilities in concise prose derived from the same admitted structured records.
+Preserve the table, functional qualifications, clock/reset material and normative
+content; do not infer retention, sequencing or timing from domain classification.
 
 ### 3.7 Assumptions, Scope Limits, and Allocation Boundaries
 State engineering scope, supported assumptions, and allocation boundaries. Do not use generator disclaimers or audit language; identify only the specific unsupported technical points and do not change allocation authority.
@@ -180,6 +230,18 @@ Define offset/gain calibration, compensation, and self-test behavior if applicab
 Define noise, distortion, sensitivity, drift, crosstalk, and PSRR/CMRR requirements as applicable.
 
 ### 5. Digital sub-system
+
+Before 5.1, provide a brief descriptive overview of the project's digital
+subsystem: its role, principal elements, and the control, processing, storage
+and interface responsibilities established by the applicable evidence.
+Use reviewed source-bound prose from `config/srs_digital_subsystem_summary.json`.
+Bind it to the explicitly selected snapshot, immutable architecture fingerprint,
+applicable digital owners and existing authorized SRS source excerpts. Reject
+stale or changed bindings; do not silently reuse the summary for another project
+or snapshot. Preserve conditions, optionality and processing ownership, including
+source-qualified modes. The reviewed prose is presentation content, not authority
+for requirements, allocations, ownership or another document's source use.
+Keep this overview distinct from the detailed block catalog in 5.1.
 
 #### 5.1 Digital block list
 List the project-dependent digital block names from the current architecture-analysis block inventory as standard Markdown bullets, one block per line; generic block names in this template are rules, not output values.

@@ -6,20 +6,26 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import subprocess
+from subprocess import CalledProcessError
+from process_launch import run_background
 import sys
 from pathlib import Path
 
 from approved_snapshot_resolver import resolve_complete_snapshot_id
+from final_sysml_timing import timed_step
 
 
 def _run(root: Path, label: str, command: list[str]) -> int:
     print(f"\n{label}: START")
     print("Command:", " ".join(command))
-    result = subprocess.run([sys.executable, *command], cwd=root)
-    if result.returncode:
-        print(f"{label}: FAIL (exit={result.returncode})")
-        return result.returncode
+    try:
+        with timed_step(label):
+            result = run_background([sys.executable, *command], cwd=root)
+            if result.returncode:
+                raise CalledProcessError(result.returncode, command)
+    except CalledProcessError as error:
+        print(f"{label}: FAIL (exit={error.returncode})")
+        return error.returncode
     print(f"{label}: PASS")
     return 0
 
@@ -55,11 +61,14 @@ def main() -> int:
     if context_path.exists():
         import json
         project_id = str(json.loads(context_path.read_text(encoding="utf-8")).get("project_name") or project_id)
-    snapshot_id = resolve_complete_snapshot_id(root, project_id=project_id, snapshot_id=args.snapshot_id)
+    with timed_step("snapshot resolution"):
+        snapshot_id = resolve_complete_snapshot_id(root, project_id=project_id, snapshot_id=args.snapshot_id)
     from readiness_checklist import sync_checklist_from_excel
 
     try:
-        if sync_checklist_from_excel():
+        with timed_step("checklist rules XLSX synchronization"):
+            synchronized = sync_checklist_from_excel()
+        if synchronized:
             print("Checklist reference: config/readiness_checklist.xlsx; saved rule edits synchronized to JSON.")
     except (ValueError, OSError) as error:
         print("Readiness checklist synchronization blocked: " + str(error))
@@ -75,31 +84,30 @@ def main() -> int:
             "Final SysML structural review",
             ["scripts/review_architecture_sysml.py", "--scope", "stage3-structural", "--snapshot-id", snapshot_id],
         ),
-        (
-            "Final SysML central coherence validation",
-            ["scripts/validate_downstream_coherence.py", "--snapshot-id", snapshot_id],
-        ),
     ):
-        if label == "Final SysML central coherence validation":
-            assessment = assess_final_readiness(root, snapshot_id)
-            stamp_final_readiness(root, assessment)
-            _log_readiness_reports(root, assessment)
-        code = _run(root, label, command)
-        if label == "Final SysML generation" or code:
+        if _run(root, label, command):
             try:
                 print("\nCentral readiness checklist: automatic assessment after " + label)
-                if code:
-                    print("Generation/validation failed; reports assess available official artifacts, not a successful new model set.")
-                assessment = assess_final_readiness(root, snapshot_id)
+                print("Generation/validation failed; reports assess available official artifacts, not a successful new model set.")
+                with timed_step("readiness assessment for early failure"):
+                    assessment = assess_final_readiness(root, snapshot_id)
                 write_readiness_reports(root, assessment)
                 _log_readiness_reports(root, assessment)
             except (ValueError, OSError, KeyError) as error:
                 print("Readiness diagnostic unavailable: " + str(error))
-                return 1
-        if code:
             return 1
-    import json
-    if _run(root, "Final SysML readiness declaration validation",
+
+    try:
+        print("\nCentral readiness checklist: assessment after structural review")
+        with timed_step("readiness assessment after structural review"):
+            assessment = assess_final_readiness(root, snapshot_id)
+        with timed_step("readiness report and SysML stamping"):
+            stamp_final_readiness(root, assessment)
+        _log_readiness_reports(root, assessment)
+    except (ValueError, OSError, KeyError) as error:
+        print("Readiness assessment or stamping failed: " + str(error))
+        return 1
+    if _run(root, "Final SysML central coherence validation",
             ["scripts/validate_downstream_coherence.py", "--snapshot-id", snapshot_id]):
         return 1
     print("\nFinal SysML phase: PASS; implementation readiness: " + assessment["status"])

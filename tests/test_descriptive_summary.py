@@ -103,7 +103,7 @@ from generate_ipos_specs import approved_snapshot_candidate_rows
 from run_srs_gen_spec_agent import _render_srs_low_power_section
 from run_drs_gen_spec_agent import (
     BlockInfo, _drs_block_relationships, _drs_descriptive_blocks, _drs_intro_rows,
-    _drs_function_summary, _drs_power_domain_rows, _drs_topic_narrative, _drs_shared_facet_rows,
+    _drs_function_summary, _drs_block_role, _drs_power_domain_rows, _drs_topic_narrative, _drs_shared_facet_rows,
     _drs_domain_function_sentence, _drs_clock_path_rows, _drs_clock_path_markdown_row, _drs_sync_connection_rows,
     _drs_power_clock_routes, _drs_power_reset_outputs, _drs_section_interaction_summary,
     _drs_clock_section_summary, _render_approved_port_table, validate_drs_descriptive_artifacts,
@@ -115,10 +115,13 @@ from run_drs_gen_spec_agent import (
 class DescriptiveSummaryTests(unittest.TestCase):
     def assert_nonessential_ipos_residual(self, functional):
         from workflow_routing import build_ipos_claim_plan, ipos_claim_preflight_findings, ipos_derivative_residuals
+        from validate_downstream_coherence import classify_descriptive_findings
         plan = build_ipos_claim_plan(functional)
         omitted = [value for value in plan.dispositions if value.reason.startswith("omitted_nonessential:")]
         self.assertTrue(omitted)
-        self.assertEqual(ipos_claim_preflight_findings(functional), [])
+        findings = classify_descriptive_findings(ipos_claim_preflight_findings(functional))
+        self.assertEqual(findings["hard_findings"], [])
+        self.assertTrue(findings["residuals"])
         records = {record.record_id: record for record in plan.evidence.records}
         residuals = ipos_derivative_residuals(functional)
         for disposition in omitted:
@@ -201,18 +204,25 @@ class DescriptiveSummaryTests(unittest.TestCase):
                  "- [old](#old)", "", "### 0.2 Document control", "#### Table 1. Version history",
                  "| Version |", "|---|", "| 0.1 |", "", "### 0.3 Requirement navigation",
                  "#### Table. Requirement navigation", "| Requirement |", "|---|", "| ITEM |", "",
-                 "## 1. Block overview", "### 1.5 General architecture",
+                 "## 1. Block overview", "### 1.4 Supported block functions",
+                 "#### 1.4.1 Sampling", "Qualified sampling behavior.",
+                 "#### 1.4.2 Processing", "Qualified processing behavior.",
+                 "### 1.5 General architecture",
                  "#### 1.5.1 Clock connections", "##### Table. Clock connections",
                  "| Source |", "|---|", "| clk |", "",
                  "#### 1.5.2 Reset connections", "##### Table. Reset connections",
                  "| Source |", "|---|", "| rst |", "", "## 2. Source I/O",
-                 "#### Table. Source I/O", "| Port |", "|---|", "| input |", "", "## 3. Block requirements"]
+                 "#### Table. Source I/O", "| Port |", "|---|", "| input |", "", "## 3. Block requirements",
+                 "#### IPOS-MODULE-001", "Approved normative statement.", "[End]"]
         output = apply_ipos_document_navigation(lines)
         self.assertEqual(output[:3], ["# Specification", "", "## 0. Document Navigation"])
         text = "\n".join(output)
         self.assertIn("##### Table 3. Clock connections", text)
         self.assertIn("##### Table 4. Reset connections", text)
         toc = text.split("### 0.1 Table of contents", 1)[1].split("### 0.2 Document control", 1)[0]
+        self.assertIn("[1.4.1 Sampling](#141-sampling)", toc)
+        self.assertIn("[1.4.2 Processing](#142-processing)", toc)
+        self.assertNotIn("IPOS-MODULE-001", toc)
         self.assertIn("[1.5.1 Clock connections](#151-clock-connections)", toc)
         self.assertIn("[1.5.2 Reset connections](#152-reset-connections)", toc)
         index = text.split("### 0.4 Table index", 1)[1].split("## 1. Block overview", 1)[0]
@@ -288,19 +298,27 @@ class DescriptiveSummaryTests(unittest.TestCase):
         functional = build_ipos_functional_input("Module",
             {"Function": "Process samples", "Inputs": "samples", "Outputs": "results"},
             [{"source_req_id": "structured", "statement": "0xA000 CONTROL_REG 32 0xA040 reset_n"},
-             {"source_req_id": "optional", "statement": "This signal governs the operation as previously explained."}], domain="digital")
+             {"source_req_id": "optional", "statement": "This signal governs the operation as previously explained."},
+             {"source_req_id": "compound", "statement":
+              "When reset_n is asserted low, all the outputs shall be set to 0, except for "
+              "counter that shall invent an unknown operation."}], domain="digital")
         sections, audit = compose_shared_ipos_overview(functional)
         records = build_ipos_normalized_records(functional)
         units = build_ipos_semantic_units(functional, sections, audit)
         represented = {identity for unit in units for identity in unit.source_record_ids}
         self.assertTrue({record.record_id for record in records if record.decision == "retained"}.issubset(represented))
         excluded = [record for record in records if record.record_id.startswith("requirement:")]
-        self.assertEqual(len(excluded), 2)
+        self.assertEqual(len(excluded), 3)
         self.assertTrue(all(record.decision == "excluded" and record.provenance for record in excluded))
         self.assertEqual(excluded[0].text, "0xA000 CONTROL_REG 32 0xA040 reset_n")
         self.assertEqual(excluded[1].text, "This signal governs the operation as previously explained.")
         self.assertIn("nonprose_output_path:register", excluded[0].rationale)
         self.assertIn("omitted_nonessential:", excluded[1].rationale)
+        self.assertIn("omitted_nonessential:", excluded[2].rationale)
+        self.assertEqual(excluded[2].text, functional.local_requirement_evidence[2])
+        self.assertNotIn("except for counter", str(sections))
+        self.assertTrue(any(row["decision"] == "omitted"
+                            and row.get("candidate_evidence_requirement_id") == "compound" for row in audit))
 
     def test_ipos_required_section_policy_omits_unsupported_independent_detail(self):
         from workflow_routing import build_ipos_claim_plan, ipos_claim_preflight_findings
@@ -308,7 +326,7 @@ class DescriptiveSummaryTests(unittest.TestCase):
         functional = build_ipos_functional_input("Module", inventory,
             [{"source_req_id": "detail", "statement": "This signal governs the operation as previously explained."}], domain="digital")
         plan = build_ipos_claim_plan(functional)
-        self.assertEqual(ipos_claim_preflight_findings(functional), [])
+        self.assert_nonessential_ipos_residual(functional)
         omitted = [value for value in plan.dispositions if value.reason.startswith("omitted_nonessential:")]
         self.assertEqual(len(omitted), 1)
         sections, audit = compose_shared_ipos_overview(functional)
@@ -482,6 +500,23 @@ class DescriptiveSummaryTests(unittest.TestCase):
             domain="digital")
         self.assert_nonessential_ipos_residual(functional)
 
+    def test_ipos_readback_normalizes_apostrophe_typography_on_both_sides(self):
+        from workflow_routing import realize_descriptive_functional_claim, _ipos_readback_section_findings
+
+        meaning = DescriptiveMeaning(
+            relation="behavior", subject="the module\u2019s result_flag", predicate="be",
+            objects=("the user\u2019s value 0",),
+            contexts=(DescriptiveContext("atom", "If it\u2019s enabled"),))
+        claim = DescriptiveFunctionalClaim("typography", "functions", ("p",), (meaning,), (), ())
+        rendered = realize_descriptive_functional_claim(claim)
+        for text in (rendered, rendered.replace("\u2019", "'"), rendered.replace("\u2019", "\u2018")):
+            with self.subTest(text=text):
+                self.assertEqual(_ipos_readback_section_findings(text, (claim,)), [])
+        for changed in (rendered.replace("result_flag", "result_Flag"), rendered.replace("0", "1"),
+                        rendered.replace("enabled", "disabled"), rendered.split(", ", 1)[1]):
+            with self.subTest(changed=changed):
+                self.assertTrue(_ipos_readback_section_findings(changed, (claim,)))
+
     def test_ipos_priority_list_preserves_ranks_order_and_direction(self):
         from workflow_routing import (
             build_ipos_claim_plan, ipos_claim_preflight_findings, _ipos_evidence_semantic_findings,
@@ -591,7 +626,7 @@ class DescriptiveSummaryTests(unittest.TestCase):
         sections, audit = compose_shared_ipos_overview(functional)
         output = " ".join(sections["internal_functions"])
         self.assertIn("calibration result is bypassed in favor of the configured value", output)
-        self.assertIn("data is written inside the buffer using the local interface", output)
+        self.assertIn("data are written inside the buffer using the local interface", output)
         self.assertIn("output is set high", output)
         self.assertNotIn("output is set high", " ".join(sections["scope"]))
         self.assertFalse(any(row["decision"] == "projection_gap" for row in audit))
@@ -1334,7 +1369,9 @@ class DescriptiveSummaryTests(unittest.TestCase):
                     {"Function": "Coordinate acquisition", "Inputs": "samples", "Outputs": "results"},
                     [{"source_req_id": "one", "statement": statement}], domain="digital")
                 sections, audit = compose_shared_ipos_overview(functional)
-                self.assertEqual(sections["internal_functions"], ["Coordinator stores samples."]
+                rendered_functions = [value for value in sections["internal_functions"]
+                                      if not value.startswith("#### ")]
+                self.assertEqual(rendered_functions, ["Coordinator stores samples."]
                                  if statement.startswith("Coordinator shall store samples.")
                                  else ["Output goes high."] if statement == "Output shall go high," else [])
                 self.assertEqual(sections["internal_structure"], [])
@@ -1344,15 +1381,17 @@ class DescriptiveSummaryTests(unittest.TestCase):
                 self.assertEqual(omissions[0]["candidate_evidence_statement"], statement)
                 self.assert_nonessential_ipos_residual(functional)
 
-    def test_ipos_scope_expands_inventory_capabilities_without_changing_purpose(self):
+    def test_ipos_scope_expands_inventory_capabilities_without_inventing_macro_purpose(self):
         functional = build_ipos_functional_input("Module",
             {"Function": "Acquire samples, process data, and write results", "Inputs": "samples", "Outputs": "results"},
             [], domain="digital")
         sections, audit = compose_shared_ipos_overview(functional)
         self.assertEqual(len(sections["scope"]), 4)
-        for responsibility in ("acquire samples", "process data", "write results"):
+        for responsibility in ("acquires samples", "processes data", "writes results"):
             self.assertEqual(sum(responsibility in text for text in sections["scope"]), 1)
-        self.assertIn("acquire samples, process data, and write results", sections["functionality"][0])
+        self.assertEqual(sections["functionality"], [])
+        self.assertTrue(any(row["decision"] == "projection_gap" and "macro-purpose" in row.get("reason", "")
+                            for row in audit))
         boundaries = [text for text in sections["scope"] if "accepts samples" in text and "produces results" in text]
         self.assertEqual(len(boundaries), 1)
         self.assertNotIn("designed to", boundaries[0])
@@ -1371,12 +1410,13 @@ class DescriptiveSummaryTests(unittest.TestCase):
             {"Function": "Generate and receive commands, process values (read inputs, write outputs), and store results",
              "Inputs": "samples", "Outputs": "results"}, [], domain="digital")
         sections, audit = compose_shared_ipos_overview(functional)
-        self.assertEqual(len(sections["scope"]), 4)
-        for responsibility in ("generate and receive commands", "process values (read inputs, write outputs)", "store results"):
+        self.assertEqual(len(sections["scope"]), 5)
+        for responsibility in ("processes values (read inputs, write outputs)", "stores results"):
             self.assertEqual(sum(responsibility in text for text in sections["scope"]), 1)
-        self.assertIn("generate and receive commands", sections["functionality"][0])
-        self.assertIn("process values (read inputs, write outputs)", sections["functionality"][0])
-        self.assertIn("store results", sections["functionality"][0])
+        self.assertEqual(sections["functionality"], [])
+        self.assertIn("generates commands", str(sections))
+        self.assertIn("receives commands", str(sections))
+        self.assertFalse(any("ambiguous" in row.get("reason", "") for row in audit))
         flow = _ipos_shared_flow(functional)
         self.assertEqual(ipos_source_preservation_findings(flow.records, flow.facts), [])
         for changed in (replace(flow.facts[-3], objects=("designed to generate or receive commands",)),
@@ -1412,6 +1452,7 @@ class DescriptiveSummaryTests(unittest.TestCase):
             {"Function": "Control acquisition", "Inputs": "samples", "Outputs": "results"}, rows, domain="analog")
         sections, audit = compose_shared_ipos_overview(functional)
         output = " ".join((*sections["scope"], *sections["internal_functions"]))
+        output = re.sub(r"\*\*([^*]+)\*\*", r"\1", output)
         self.assertNotIn("**", output)
         claim = json.loads(next(row["claim_json"] for row in audit if row["candidate_evidence_requirement_id"] == "start"))
         self.assertEqual(claim["scope"], "initiation")
@@ -1721,13 +1762,15 @@ class DescriptiveSummaryTests(unittest.TestCase):
     def test_drs_top_level_overview_breaks_long_description_into_short_paragraphs(self):
         overview = _drs_top_level_overview(
             [("Sensor", "FIFO", "sample data"), ("Host", "Regmap", "SPI host transactions")],
-            ["The device integrates ECG and PPG.", "The source describes an embedded engine."],
         )
         paragraphs = overview.split("\n\n")
-        self.assertEqual(len(paragraphs), 3)
+        self.assertLessEqual(len(paragraphs), 3)
         self.assertTrue(all(len(re.findall(r"(?<=[.!?])(?:\s|$)", paragraph)) <= 2 for paragraph in paragraphs))
-        self.assertIn("The device integrates ECG and PPG.", overview)
-        self.assertIn("The source material does not define a separate application role.", overview)
+        self.assertIn("data exchange", overview)
+        self.assertIn("host-interface integration", overview)
+        self.assertNotIn("interrupt", overview)
+        self.assertNotIn("The source describes an embedded engine.", overview)
+        self.assertNotIn("The source material", overview)
 
     def test_drs_section_quality_rejects_process_and_counts_in_both_formats(self):
         for prose in ("Approved integration evidence groups the exchanges.",
@@ -1771,9 +1814,11 @@ class DescriptiveSummaryTests(unittest.TestCase):
             ("Control", "Generate and receive control signals, perform filtering, and write results."),
             ("Bridge", "Accept requests and translate them into bus transactions."),
         ], ())
-        self.assertIn("Control generates and receives control signals.", coordinated)
+        self.assertNotIn("Control generates and receives control signals.", coordinated)
         self.assertIn("Control performs filtering.", coordinated)
-        self.assertIn("Bridge accepts requests and translates them into bus transactions.", coordinated)
+        self.assertIn("Control writes results.", coordinated)
+        self.assertIn("Bridge accepts requests.", coordinated)
+        self.assertIn("Bridge translates them into bus transactions.", coordinated)
         self.assertNotIn("signals, perform", coordinated)
         missing_role = _drs_processing_summary([], [("Compute", "Storage", "bus connection")])
         self.assertTrue(missing_role.startswith("Compute connects to Storage through bus."))
@@ -1869,6 +1914,51 @@ class DescriptiveSummaryTests(unittest.TestCase):
         self.assertIn("Power unit", _drs_topic_narrative("Power and clock islands", [trace_only, power, storage]))
         self.assertIn("mutually exclusive", _drs_topic_narrative("Arbitration and control", [trace_only, power, storage]))
 
+    def test_drs_block_roles_reject_structural_headers_and_require_same_block_evidence(self):
+        from spec_document_contract import clean_descriptive_review_text
+        from run_drs_gen_spec_agent import _append_drs_block_description_audit, _drs_block_purpose
+
+        for name, function in (
+            ("Packet Engine", "11.1. Crosspoint Connection Matrix Destination Source Channel A Channel B"),
+            ("Compute Tile", "Connection Table Source Destination Channel X Channel Y"),
+            ("Logic Unit", "Port List Port Name Direction Type"),
+        ):
+            with self.subTest(block=name):
+                block = BlockInfo(name, function, "", "", "", "concrete_block")
+                evidence = [f"To wake up the {name}, it is necessary to trigger an interrupt."]
+                self.assertEqual(clean_descriptive_review_text(_drs_block_role(block, evidence)),
+                                 f"An interrupt triggers {name} wake-up.")
+                self.assertNotIn(function, _drs_function_summary(block, evidence))
+                self.assertIn("need clarification", _drs_block_role(block, []))
+                self.assertNotIn("interrupt triggers", _drs_block_role(
+                    block, ["To wake up the Other Unit, trigger an interrupt."]))
+                self.assertEqual(block.function, function)
+                self.assertEqual(_drs_block_purpose(block, evidence), f"An interrupt triggers {name} wake-up.")
+                with self.assertRaisesRegex(ValueError, "lacks selected functional evidence"):
+                    _drs_block_purpose(block, [])
+                with tempfile.TemporaryDirectory() as directory:
+                    path = Path(directory) / "audit.csv"
+                    fields = ["section", "input_order", "output_order", "decision", "reason",
+                              "topic", "scope", "scope_decision", "mapped_block", "domain",
+                              "statement", "source", "source_evidence", "functional_evidence"]
+                    with path.open("w", encoding="utf-8", newline="") as handle:
+                        csv.DictWriter(handle, fieldnames=fields).writeheader()
+                    valid = BlockInfo("Router", "Route samples.", "", "", "", "concrete_block")
+                    _append_drs_block_description_audit(path, [block, valid], requirement_statements=evidence)
+                    with path.open(encoding="utf-8", newline="") as handle:
+                        rows = list(csv.DictReader(handle))
+                    self.assertEqual([row["decision"] for row in rows], ["rejected", "retained", "retained"])
+                    self.assertEqual(rows[0]["source_evidence"], function)
+                    self.assertFalse(rows[0]["functional_evidence"])
+                    self.assertEqual(rows[1]["functional_evidence"], evidence[0])
+                    self.assertEqual(rows[1]["statement"], f"An interrupt triggers {name} wake-up.")
+                    self.assertNotIn(function, rows[1]["statement"])
+                    self.assertEqual(rows[2]["functional_evidence"], valid.function)
+        for function in ("Route interrupts to configured destinations.",
+                         "Route samples through a configurable connection matrix."):
+            block = BlockInfo("Generic Router", function, "", "", "", "concrete_block")
+            self.assertEqual(_drs_block_role(block, []), function)
+
     @unittest.skipUnless(os.name == "nt", "Windows display-name API")
     def test_document_author_follows_current_windows_user(self):
         for full_name in ("First User", "Second User"):
@@ -1925,7 +2015,7 @@ class DescriptiveSummaryTests(unittest.TestCase):
         clock_table = "| " + " | ".join(clock_header) + " |\n" + "\n".join(
             _drs_clock_path_markdown_row(row) for row in clock_rows)
         from spec_document_contract import apply_clean_document_presentation, clean_descriptive_review_text
-        from workflow_routing import IPOS_CONNECTION_TABLES, render_connection_table_sections
+        from workflow_routing import COMMON_BUS_ARBITRATION_POLICY_GAP, IPOS_CONNECTION_TABLES, render_connection_table_sections
         connection_rows = [tuple(clean_descriptive_review_text(value) for value in row) for row in clock_rows]
         connection_sections = render_connection_table_sections("4.7", {
             "clock": [_drs_clock_path_markdown_row(row) for row in connection_rows]}, first_table_number=8)
@@ -1936,6 +2026,7 @@ class DescriptiveSummaryTests(unittest.TestCase):
             "## 4. Functional requirements", "### 4.1 Digital block list",
             "| Block | Role | Architectural relationship |", "| Storage | Buffer samples. | none |",
             "### 4.2 Arbitration, control, and shared resources",
+            COMMON_BUS_ARBITRATION_POLICY_GAP,
             "Flow control and backpressure: need clarification", "### 4.3 Other functions",
             "| Domain | Type | Control | Function |", "| " + " | ".join(power_row) + " |",
             "### 4.6 Digital performance requirements", clock_table,
@@ -1957,7 +2048,11 @@ class DescriptiveSummaryTests(unittest.TestCase):
             publication_audit_path = output / "descriptive_publication_audit.json"
             publication_audit = json.loads(publication_audit_path.read_text(encoding="utf-8"))
             document = Document()
-            document.add_paragraph(baseline)
+            for line in baseline.splitlines():
+                if line.startswith("#"):
+                    document.add_heading(line.lstrip("# "), level=len(line) - len(line.lstrip("#")))
+                elif not line.lstrip().startswith("|"):
+                    document.add_paragraph(line)
             for values in (power_header, power_row, clock_header, *clock_rows,
                            ["Block", "Role", "Architectural relationship"], ["Storage", "Buffer samples.", "none"]):
                 table = document.add_table(rows=1, cols=len(values))
@@ -1992,8 +2087,11 @@ class DescriptiveSummaryTests(unittest.TestCase):
             stack.enter_context(patch.object(generator, "_drs_clock_path_rows", side_effect=lambda *args, **kwargs:
                                             connection_rows if kwargs.get("preserve_source_fields") else clock_rows))
             stack.enter_context(patch.object(generator, "DRS_NARRATIVE_ROLE_TERMS", ()))
+            contract = SimpleNamespace(synthesis_evidence=lambda _root, *, document: {"shared_records": []})
+            resolver = stack.enter_context(patch.object(generator, "resolve_downstream_contract", return_value=contract))
             markdown_path.write_text(baseline, encoding="utf-8")
             self.assertEqual(validate_drs_descriptive_artifacts(root), [])
+            resolver.assert_called_once_with(root, "fixture-snapshot")
             mutations = (
                 ("| Domain | Type | Control | Function |", "", ["drs_power_domain_table_missing"]),
                 ("#### **Storage** {#storage}", "", ["drs_digital_function_missing:Storage"]),

@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Iterator, Mapping, Sequence
 
 DEFAULT_CANONICAL_DB = Path("data/canonical/canonical_store.sqlite")
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 7
 
 LIFECYCLE_STATES = frozenset({"staged", "under_review", "approved", "impacted", "superseded", "rejected", "rolled_back"})
 APPROVAL_STATES = frozenset({"pending", "approved", "rejected", "approval_required", "revoked"})
@@ -256,6 +256,10 @@ ALTER TABLE architecture_mappings ADD COLUMN lineage_candidate_parent_req_ids TE
 ALTER TABLE requirement_allocations ADD COLUMN lineage_candidate_parent_req_ids TEXT NOT NULL DEFAULT '';
 """
 
+_MIGRATION_7 = """
+ALTER TABLE canonical_requirement_revisions ADD COLUMN metadata_json TEXT NOT NULL DEFAULT '{}';
+"""
+
 
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -290,6 +294,14 @@ def migrate(connection: sqlite3.Connection) -> None:
             connection.execute("INSERT INTO schema_migrations(version, name, checksum, applied_at) VALUES (?, ?, ?, ?)", (1, "initial_workflow_model", schema_checksum, utc_now()))
     elif migration_1[0] != schema_checksum:
         raise RuntimeError("Canonical schema migration checksum changed after application.")
+    migration_7_checksum = hashlib.sha256(_MIGRATION_7.encode("utf-8")).hexdigest()
+    migration_7 = connection.execute("SELECT checksum FROM schema_migrations WHERE version = 7").fetchone()
+    if not migration_7:
+        with connection:
+            connection.executescript(_MIGRATION_7)
+            connection.execute("INSERT INTO schema_migrations(version, name, checksum, applied_at) VALUES (?, ?, ?, ?)", (7, "canonical_revision_metadata", migration_7_checksum, utc_now()))
+    elif migration_7[0] != migration_7_checksum:
+        raise RuntimeError("Canonical revision metadata migration checksum changed after application.")
     migration_2_checksum = hashlib.sha256(_MIGRATION_2.encode("utf-8")).hexdigest()
     migration_2 = connection.execute("SELECT checksum FROM schema_migrations WHERE version = 2").fetchone()
     if not migration_2:

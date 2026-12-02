@@ -10,6 +10,7 @@ import json
 from datetime import datetime
 from pathlib import Path
 import re
+import textwrap
 from typing import Dict, Iterable, List, Optional, Tuple
 
 from openpyxl import load_workbook
@@ -103,6 +104,82 @@ def quote(value: str) -> str:
 
 def doc_text(value: str) -> str:
     return re.sub(r"\*/", "* /", (value or "").strip())
+
+
+def descriptive_doc(label: str, entries: Iterable[str], *, context: str = "") -> str:
+    wrapper = textwrap.TextWrapper(
+        width=100, initial_indent="            ", subsequent_indent="            ",
+        break_long_words=False, break_on_hyphens=False,
+    )
+
+    def render(text: str) -> str:
+        return "\n".join(wrapper.fill(line) for line in text.splitlines())
+
+    paragraphs = []
+    headings = []
+    for entry in entries:
+        for line in doc_text(entry).splitlines():
+            paragraph = " ".join(line.split())
+            if not paragraph:
+                continue
+            if re.match(r"^#{1,6}\s", paragraph):
+                headings.append(paragraph)
+                continue
+            paragraphs.append("\n".join([*headings, paragraph]))
+            headings = []
+    if headings:
+        paragraphs.append("\n".join(headings))
+
+    sentence_boundary = re.compile(
+        r"(?<=[.!?])(?<!\d\.)\s+|(?<=[:;])\s+(?=(?:\d+[.)]|\([A-Za-z0-9]+\)|[-*+])\s+)"
+    )
+    readable_paragraphs = []
+    for paragraph in paragraphs:
+        heading_context, _separator, prose = paragraph.rpartition("\n")
+        sentences = []
+        for sentence in sentence_boundary.split(prose):
+            starts_enumeration = re.match(r"^(?:\d+[.)]|\([A-Za-z0-9]+\)|[-*+])\s+", sentence)
+            if sentences and (len(sentences) == 2 or starts_enumeration):
+                readable_paragraphs.append("\n".join(filter(None, (heading_context, " ".join(sentences)))))
+                heading_context = ""
+                sentences = []
+            sentences.append(sentence)
+        readable_paragraphs.append("\n".join(filter(None, (heading_context, " ".join(sentences)))))
+
+    chunks = []
+    current = ""
+    for paragraph in readable_paragraphs:
+        rendered = render(paragraph)
+        candidate = current + "\n\n" + rendered if current else rendered
+        if current and len(candidate.splitlines()) > 7:
+            chunks.append(current)
+            current = ""
+        if len(rendered.splitlines()) <= 7:
+            current = current + "\n\n" + rendered if current else rendered
+            continue
+        sentence_group = ""
+        heading_context, _separator, prose = paragraph.rpartition("\n")
+        for index, sentence in enumerate(sentence_boundary.split(prose)):
+            if index == 0 and heading_context:
+                sentence = heading_context + "\n" + sentence
+            candidate = sentence_group + " " + sentence if sentence_group else sentence
+            if sentence_group and len(render(candidate).splitlines()) > 7:
+                chunks.append(render(sentence_group))
+                sentence_group = sentence
+            else:
+                sentence_group = candidate
+        current = render(sentence_group)
+    if current:
+        chunks.append(current)
+    if not chunks:
+        chunks.append("")
+
+    documents = []
+    for index, chunk in enumerate(chunks, 1):
+        part = f" part={index}/{len(chunks)}" if len(chunks) > 1 else ""
+        suffix = f" {context}" if context else ""
+        documents.append(f"        doc /* {label}{part} |{suffix}\n{chunk}\n        */;")
+    return "\n\n".join(documents)
 
 
 def sysml_header(snapshot_id: str, contract_fingerprint: str) -> str:
@@ -366,6 +443,7 @@ def build_block_model(
     ports: List[Dict[str, str]],
     ipos_requirements: List[Dict[str, str]],
     *, scope: SysMLMaterializationScope, descriptive_sections: Optional[Dict[str, List[str]]] = None,
+    figure_documentation: Optional[List[str]] = None,
 ) -> str:
     scope.require_valid()
     materialization = scope.block_for_label(name)
@@ -385,12 +463,13 @@ def build_block_model(
         f'        attribute outputs : String = "{quote(block.get("Outputs", ""))}";',
         f"        attribute approvedPortCount : Integer = {len(ports)};",
         f"        attribute linkedRequirementCount : Integer = {len(ipos_requirements)};",
-        f"        doc /* block={doc_text(name)} | description={doc_text(block_description(name, block, requirements, ports))} */;",
+        descriptive_doc(f"block={doc_text(name)}",
+                        [block_description(name, block, requirements, ports)], context="description="),
     ]
+    lines.extend(figure_documentation or [])
     for role, entries in (descriptive_sections or {}).items():
         if entries:
-            text = " ".join(" ".join(entry.split()) for entry in entries)
-            lines.append(f"        doc /* governedOverview:{role} | {doc_text(text)} */;")
+            lines.append(descriptive_doc(f"governedOverview:{role}", entries))
     if not ports:
         lines.append("        doc /* No approved source ports are currently assigned to this block. */;")
     if not ipos_requirements:
@@ -451,7 +530,7 @@ def build_digital_subsystem_model(
     blocks: Dict[str, Dict[str, str]],
     ports: List[Dict[str, str]],
     drs_requirements: List[Dict[str, str]],
-    *, scope: SysMLMaterializationScope,
+    *, scope: SysMLMaterializationScope, figure_documentation: Optional[List[str]] = None,
 ) -> str:
     scope.require_valid()
     digital_blocks = [block for block in scope.blocks if block.target == "Digital IPOS"]
@@ -465,6 +544,7 @@ def build_digital_subsystem_model(
         lines.append(f"    private import {block.package}::*;")
     lines.extend(["", "    part def DigitalSubsystem {"])
     lines.append('        attribute displayName : String = "Digital Subsystem";')
+    lines.extend(figure_documentation or [])
     for row in drs_requirements:
         drs_req_id = (row.get("drs_req_id") or "").strip()
         source_req_id = (row.get("source_req_id") or "").strip()
@@ -498,7 +578,7 @@ def build_model(
     ports_by_owner: Optional[Dict[str, List[Dict[str, str]]]] = None,
     srs_requirements: Optional[List[Dict[str, str]]] = None,
     approved_srs_source_ids: Optional[set[str]] = None,
-    *, scope: SysMLMaterializationScope,
+    *, scope: SysMLMaterializationScope, figure_documentation: Optional[Dict[str, List[str]]] = None,
 ) -> str:
     """Build the hierarchical top model; block definitions live in sibling model files."""
     scope.require_valid()
@@ -531,6 +611,7 @@ def build_model(
             f"    part def {sysml_name(subsystem)} {{",
             f'        attribute displayName : String = "{subsystem}";',
         ])
+        lines.extend((figure_documentation or {}).get("ARS", []))
         _append_ports(lines, ports_by_owner.get(subsystem, []), "        ")
         for name in subsystem_blocks[subsystem]:
             block = scope.block_for_label(name)
@@ -547,6 +628,7 @@ def build_model(
         "        part topAnalog : TopAnalogArchitecture;",
         "        part topDigital : DigitalSubsystem;",
     ])
+    lines.extend((figure_documentation or {}).get("SRS", []))
     _append_ports(lines, ports_by_owner.get(scope.system_definition, []), "        ")
     system_requirements = srs_requirements if srs_requirements is not None else system_level_requirements
     if system_requirements:
@@ -610,6 +692,11 @@ def main() -> int:
     drs_traceability = repo_root / "artifacts/stage5_drs/drs_traceability_matrix.csv"
     downstream_contract = resolve_downstream_contract(repo_root, snapshot.snapshot_id)
     scope = resolve_sysml_materialization_scope(repo_root, contract=downstream_contract).require_valid()
+    from frozen_review import resolve_review_bundle
+    from snapshot_publication import sysml_figure_documentation, validate_figure_model_scope, validate_sysml_publication
+
+    publication = resolve_review_bundle(repo_root, snapshot.snapshot_id)
+    validate_figure_model_scope(publication, scope)
     manifest = scope.manifest_path
     if args.manifest and Path(args.manifest).resolve() != manifest.resolve():
         raise ValueError("SYSML_SCOPE_MANIFEST_ADDRESS_MISMATCH")
@@ -669,6 +756,8 @@ def main() -> int:
             ports_by_block.get("Digital Subsystem", []),
             drs_requirements,
             scope=scope,
+            figure_documentation=sysml_figure_documentation(
+                publication, digital_subsystem_path, "DRS", model_dir=output.parent, scope=scope, domain="digital"),
         ),
         encoding="utf-8",
     )
@@ -690,6 +779,8 @@ def main() -> int:
             ipos_requirements_by_block.get(name, []),
             scope=scope,
             descriptive_sections=descriptive_model["sections"],
+            figure_documentation=sysml_figure_documentation(publication, block_path, "IPOS", model_dir=output.parent,
+                                                            block=name, domain=domain),
         ), encoding="utf-8")
         generated_files.append(block_path)
     for stale_path in blocks_dir.glob("*.sysml"):
@@ -705,10 +796,16 @@ def main() -> int:
             srs_requirements,
             approved_ids_by_target["SRS"],
             scope=scope,
+            figure_documentation={
+                "SRS": sysml_figure_documentation(publication, output, "SRS", model_dir=output.parent),
+                "ARS": sysml_figure_documentation(
+                    publication, output, "ARS", model_dir=output.parent, scope=scope, domain="analog"),
+            },
         ),
         encoding="utf-8",
     )
     generated_files.append(output)
+    validate_sysml_publication(repo_root, snapshot.snapshot_id, scope, frozen_payload=publication)
     legacy_stage3_sysml = repo_root / "artifacts/stage3_srs/system_requirements_specification.sysml"
     if legacy_stage3_sysml.exists():
         legacy_stage3_sysml.unlink()

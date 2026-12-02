@@ -9,6 +9,7 @@ import hashlib
 import json
 from pathlib import Path
 from approved_snapshot_resolver import validate_governed_source_context
+from governed_descriptive_scope import DESCRIPTIVE_REVIEW_FIELDS
 
 
 def _ids(value: str) -> list[str]:
@@ -85,7 +86,7 @@ def validate_approval_evidence(profile_path: Path, draft_path: Path, mapping_pat
         if not isinstance(record, dict) or record.get("review_decision") != "approved":
             continue
         original = candidates.get(record.get("record_id"))
-        review_fields = {"review_decision", "mapped_block", "domain", "review_rationale"}
+        review_fields = set(DESCRIPTIVE_REVIEW_FIELDS)
         if original is None or {key: value for key, value in record.items() if key not in review_fields} != {
                 key: value for key, value in original.items() if key not in review_fields}:
             findings.append("Approved source context differs from the reviewed descriptive candidate")

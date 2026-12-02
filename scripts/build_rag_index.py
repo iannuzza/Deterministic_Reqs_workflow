@@ -9,15 +9,20 @@ from __future__ import annotations
 import argparse
 import csv
 import html as html_lib
+import hashlib
 import json
 import re
 import sqlite3
+import sys
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from repo_paths import portable_repo_path, resolve_repo_path
 from typing import Dict, Iterable, List, Set
 
+if str(Path(__file__).resolve().parents[1]) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from retrieval.index_store import prepare_index, rag_database_path, replace_source_chunks
 try:
     from approved_vocabulary import approved_stopwords, load_approved_vocabulary
 except ModuleNotFoundError:
@@ -395,51 +400,115 @@ def _chunk_page_text(text: str, chunk_size: int, chunk_overlap: int) -> Iterable
 
 
 def _prepare_db(db_path: Path) -> sqlite3.Connection:
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(db_path))
-    conn.execute("PRAGMA journal_mode=WAL;")
-    conn.execute("PRAGMA synchronous=NORMAL;")
+    return prepare_index(db_path)
 
-    conn.executescript(
-        """
-        DROP TABLE IF EXISTS chunks;
-        DROP TABLE IF EXISTS chunk_fts;
-        DROP TABLE IF EXISTS chunk_terms_fts;
 
-        CREATE TABLE chunks (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            source_file TEXT NOT NULL,
-            page INTEGER NOT NULL,
-            section TEXT NOT NULL,
-            source_type TEXT NOT NULL,
-            chunk_index INTEGER NOT NULL,
-            start_char INTEGER NOT NULL,
-            end_char INTEGER NOT NULL,
-            chunk_text TEXT NOT NULL,
-            normalized_terms TEXT NOT NULL,
-            text_file TEXT NOT NULL
-        );
+def index_source_pages(
+    repo_root: Path, source_file: str, pages: dict[int, str] | list[str], *,
+    database_path: Path | None = None, source_sha256: str = "", source_kind: str = "unknown",
+    authored_revision: str = "", text_files: dict[int, str] | None = None,
+    chunk_size: int = 1200, chunk_overlap: int = 150,
+    store_transcription: bool = True,
+) -> dict:
+    from retrieval.source_evidence import source_identity
 
-        CREATE VIRTUAL TABLE chunk_fts USING fts5(
-            chunk_id UNINDEXED,
-            source_file,
-            page,
-            section,
-            source_type,
-            chunk_text
-        );
+    source_file = source_identity(repo_root, resolve_repo_path(repo_root, source_file))
+    database = database_path or rag_database_path(repo_root)
+    vocabulary = _load_domain_vocabulary(repo_root, _load_project_context(repo_root))
+    page_map = dict(enumerate(pages, 1)) if isinstance(pages, list) else pages
+    connection = _prepare_db(database)
+    try:
+        if not source_sha256 and connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE name='source_evidence_heads'",
+        ).fetchone():
+            cached = connection.execute(
+                "SELECT sha256 FROM source_evidence_heads WHERE source_file=?", (source_file,),
+            ).fetchone()
+            source_sha256 = cached[0] if cached else ""
+        with connection:
+            if store_transcription:
+                connection.execute(
+                    "UPDATE rag_page_transcripts SET is_current=0 WHERE source_file=? AND source_sha256=?",
+                    (source_file, source_sha256),
+                )
+                for number, text in page_map.items():
+                    connection.execute(
+                        "INSERT OR REPLACE INTO rag_page_transcripts VALUES (?,?,?,?,?,?,1)",
+                        (source_file, source_sha256, number, hashlib.sha256(text.encode("utf-8")).hexdigest(),
+                         text, (text_files or {}).get(number, "")),
+                    )
+        indexed_pages = dict(page_map)
+        if source_sha256 and connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE name='source_evidence_pages'",
+        ).fetchone():
+            indexed_pages = dict(connection.execute(
+                "SELECT page,text FROM source_evidence_pages WHERE source_file=? AND sha256=?",
+                (source_file, source_sha256),
+            ))
+        source_text_files = {}
+        for number, text, origin in connection.execute(
+            """SELECT page,text,text_file FROM rag_page_transcripts
+                WHERE source_file=? AND source_sha256=? AND is_current=1""",
+            (source_file, source_sha256),
+        ):
+            indexed_pages[number] = text
+            source_text_files[number] = origin
+        rows = []
+        for number, text in sorted(indexed_pages.items()):
+            chunks = list(_chunk_page_text(text, chunk_size, chunk_overlap))
+            if not chunks and source_sha256:
+                chunks = [ChunkRecord(0, 0,
+                    "[Image-only source page; native text absent and OCR NOT_CHECKED. "
+                    "Original page image/layout remains in source_evidence_pages.]", "", "figure")]
+            for index, chunk in enumerate(chunks, 1):
+                rows.append({
+                    "page": number, "section": chunk.section, "source_type": chunk.source_type,
+                    "chunk_index": index, "start_char": chunk.start_char, "end_char": chunk.end_char,
+                    "chunk_text": chunk.text, "normalized_terms": _controlled_terms(chunk.text, vocabulary),
+                    "text_file": source_text_files.get(number, (text_files or {}).get(number, "")),
+                })
+        with connection:
+            changed = replace_source_chunks(
+                connection, source_file, source_sha256, rows,
+                source_kind=source_kind, authored_revision=authored_revision,
+            )
+        return {"source_file": source_file, "source_sha256": source_sha256,
+                "pages": len(indexed_pages), "chunks": len(rows), "changed": changed}
+    finally:
+        connection.close()
 
-        CREATE VIRTUAL TABLE chunk_terms_fts USING fts5(
-            chunk_id UNINDEXED,
-            source_file,
-            page,
-            section,
-            source_type,
-            normalized_terms
-        );
-        """
-    )
-    return conn
+
+def index_cached_sources(
+    repo_root: Path, database: Path | None = None, *, chunk_size: int = 1200, chunk_overlap: int = 150,
+) -> list[dict]:
+    from retrieval.source_context import retrieve_source_context
+    from retrieval.source_evidence import source_identity
+
+    database = database or rag_database_path(repo_root)
+    connection = _prepare_db(database)
+    try:
+        if not connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE name='source_evidence_heads'",
+        ).fetchone():
+            return []
+        sources = connection.execute("SELECT source_file,sha256 FROM source_evidence_heads ORDER BY source_file").fetchall()
+    finally:
+        connection.close()
+    context = _load_project_context(repo_root)
+    primary = source_identity(repo_root, resolve_repo_path(repo_root, context["source_spec_path"])) if context.get("source_spec_path") else ""
+    result = []
+    for source_file, digest in sources:
+        cached = retrieve_source_context(repo_root, source_file, database_path=database, source_sha256=digest)
+        if cached["status"] != "INDEXED":
+            raise ValueError("Incomplete cached source cannot be indexed: " + source_file)
+        result.append(index_source_pages(
+            repo_root, source_file, cached["page_texts"], database_path=database,
+            source_sha256=digest,
+            source_kind=("primary" if source_file == primary else "supplementary") if primary else "unknown",
+            chunk_size=chunk_size, chunk_overlap=chunk_overlap,
+            store_transcription=False,
+        ))
+    return result
 
 
 def main() -> int:
@@ -498,71 +567,57 @@ def main() -> int:
         _append_log(repo_root, script_name, "FAIL no_text_extracted_pages")
         return 1
 
-    conn = _prepare_db(db_path)
-    chunk_count = 0
-    source_type_counts: Dict[str, int] = {}
     html_page_cache: dict[str, dict[int, str]] = {}
-
-    try:
-        with conn:
-            for rec in records:
-                text = ""
-                source_path = resolve_repo_path(repo_root, rec.source_file)
-
-                if source_path.suffix.lower() in {".html", ".htm"} and source_path.exists():
-                    cache_key = source_path.as_posix()
-                    if cache_key not in html_page_cache:
-                        html_page_cache[cache_key] = _extract_clean_html_pages(source_path)
-                    text = html_page_cache[cache_key].get(rec.page, "")
-
-                if not text:
-                    text = rec.text_file.read_text(encoding="utf-8", errors="ignore")
-
-                for idx, chunk in enumerate(
-                    _chunk_page_text(text, args.chunk_size, args.chunk_overlap),
-                    start=1,
-                ):
-                    normalized_terms = _controlled_terms(chunk.text, domain_vocabulary)
-                    cur = conn.execute(
-                        """
-                        INSERT INTO chunks (source_file, page, section, source_type, chunk_index, start_char, end_char, chunk_text, normalized_terms, text_file)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (
-                            rec.source_file,
-                            rec.page,
-                            chunk.section,
-                            chunk.source_type,
-                            idx,
-                            chunk.start_char,
-                            chunk.end_char,
-                            chunk.text,
-                            normalized_terms,
-                            portable_repo_path(repo_root, rec.text_file),
-                        ),
-                    )
-                    chunk_id = cur.lastrowid
-                    conn.execute(
-                        "INSERT INTO chunk_fts (chunk_id, source_file, page, section, source_type, chunk_text) VALUES (?, ?, ?, ?, ?, ?)",
-                        (chunk_id, rec.source_file, str(rec.page), chunk.section, chunk.source_type, chunk.text),
-                    )
-                    conn.execute(
-                        "INSERT INTO chunk_terms_fts (chunk_id, source_file, page, section, source_type, normalized_terms) VALUES (?, ?, ?, ?, ?, ?)",
-                        (chunk_id, rec.source_file, str(rec.page), chunk.section, chunk.source_type, normalized_terms),
-                    )
-                    source_type_counts[chunk.source_type] = source_type_counts.get(chunk.source_type, 0) + 1
-                    chunk_count += 1
-    finally:
-        conn.close()
+    grouped: dict[str, dict[int, str]] = {}
+    text_files: dict[str, dict[int, str]] = {}
+    for rec in records:
+        text = ""
+        source_path = resolve_repo_path(repo_root, rec.source_file)
+        if source_path.suffix.lower() in {".html", ".htm"} and source_path.exists():
+            cache_key = source_path.as_posix()
+            if cache_key not in html_page_cache:
+                html_page_cache[cache_key] = _extract_clean_html_pages(source_path)
+            text = html_page_cache[cache_key].get(rec.page, "")
+        grouped.setdefault(rec.source_file, {})[rec.page] = text or rec.text_file.read_text(encoding="utf-8")
+        text_files.setdefault(rec.source_file, {})[rec.page] = portable_repo_path(repo_root, rec.text_file)
+    for source, pages in grouped.items():
+        if Path(source).suffix.casefold() != ".pdf":
+            index_source_pages(
+                repo_root, source, pages, database_path=db_path, text_files=text_files[source],
+                chunk_size=args.chunk_size, chunk_overlap=args.chunk_overlap,
+            )
 
     sources = sorted({rec.source_file for rec in records})
+    if str(repo_root) not in sys.path:
+        sys.path.insert(0, str(repo_root))
+    from retrieval.source_evidence import cache_pdf_source, source_identity
+    source_evidence = [
+        cache_pdf_source(db_path, resolve_repo_path(repo_root, source),
+                         source_identity(repo_root, resolve_repo_path(repo_root, source)))
+        for source in sources if Path(source).suffix.casefold() == ".pdf"
+    ]
+    for source, pages in grouped.items():
+        if Path(source).suffix.casefold() == ".pdf":
+            index_source_pages(
+                repo_root, source, pages, database_path=db_path, text_files=text_files[source],
+                chunk_size=args.chunk_size, chunk_overlap=args.chunk_overlap,
+            )
+    index_cached_sources(repo_root, db_path, chunk_size=args.chunk_size, chunk_overlap=args.chunk_overlap)
+    connection = _prepare_db(db_path)
+    try:
+        sources = [row[0] for row in connection.execute("SELECT DISTINCT source_file FROM chunks ORDER BY source_file")]
+        chunk_count = connection.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
+        source_type_counts = dict(connection.execute("SELECT source_type,COUNT(*) FROM chunks GROUP BY source_type"))
+        page_count = connection.execute("SELECT COUNT(*) FROM (SELECT DISTINCT source_file,page FROM chunks)").fetchone()[0]
+    finally:
+        connection.close()
     manifest = {
         "built_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "source_index": portable_repo_path(repo_root, source_index),
         "db_path": portable_repo_path(repo_root, db_path),
         "chunk_size": args.chunk_size,
         "chunk_overlap": args.chunk_overlap,
-        "pages_indexed": len(records),
+        "pages_indexed": page_count,
         "chunks_indexed": chunk_count,
         "chunk_source_types": source_type_counts,
         "term_normalization": {
@@ -574,6 +629,7 @@ def main() -> int:
         },
         "source_files": sources,
         "html_clean_mode": True,
+        "source_evidence": source_evidence,
     }
     manifest_path.parent.mkdir(parents=True, exist_ok=True)
     manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")

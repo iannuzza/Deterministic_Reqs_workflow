@@ -331,16 +331,18 @@ def blocker_rows(block: str, findings: list[str], functional_input, *, user_note
 
 def assess_ipos_block(repo_root: Path, *, snapshot_id: str, kind: str, block: str,
                       rows: list[dict], candidate_rows: list[dict], writer=None,
-                      descriptive_source_records=()) -> dict:
+                      descriptive_source_records=(), shared_context_records=()) -> dict:
     import generate_ipos_specs as ipos
     from workflow_routing import build_ipos_functional_input, ipos_claim_preflight_findings
 
     config = dict(ipos.CONFIG[kind])
     config["docx"] = ipos._block_docx_name(kind, block)
+    inventory = ipos._block_inventory_record(repo_root, block, snapshot_id=snapshot_id)
     functional_input = build_ipos_functional_input(
-        block, ipos._block_inventory_record(repo_root, block), rows, domain=kind, materialized=True,
-        provenance=("approved snapshot", "artifacts/stage2_mirco_arc/block_inventory.csv"),
-        candidate_requirement_rows=candidate_rows, descriptive_source_records=descriptive_source_records)
+        block, inventory, rows, domain=kind, materialized=True,
+        provenance=("approved snapshot:" + snapshot_id, inventory.get("_synthesis_source", "artifacts/stage2_mirco_arc/block_inventory.csv")),
+        candidate_requirement_rows=candidate_rows, descriptive_source_records=descriptive_source_records,
+        shared_context_records=shared_context_records)
     workbook_path, manifest_path, _companion = review_paths(repo_root, block)
     review_context = {"notes": [], "future_source_updates": []}
     if manifest_path.exists():
@@ -429,12 +431,14 @@ def emit_block_review(result: dict, snapshot_id: str) -> None:
 
 
 def assess_ipos_blocks(repo_root: Path, *, snapshot_id: str, kind: str, blocks: list[str],
-                       rows: list[dict], candidate_rows: list[dict], descriptive_source_records=()) -> list[dict]:
+                       rows: list[dict], candidate_rows: list[dict], descriptive_source_records=(),
+                       shared_context_by_block=None) -> list[dict]:
     results = []
     for block in blocks:
         result = assess_ipos_block(repo_root, snapshot_id=snapshot_id, kind=kind, block=block,
                                    rows=[row for row in rows if row["mapped_block"] == block], candidate_rows=candidate_rows,
-                                   descriptive_source_records=descriptive_source_records)
+                                   descriptive_source_records=descriptive_source_records,
+                                   shared_context_records=(shared_context_by_block or {}).get(block, ()))
         results.append(result)
         emit_block_review(result, snapshot_id)
     return results
@@ -469,7 +473,7 @@ def publication_failure_review(repo_root: Path, *, snapshot_id: str, kind: str, 
     import generate_ipos_specs as ipos
     from workflow_routing import build_ipos_functional_input
 
-    functional = build_ipos_functional_input(block, ipos._block_inventory_record(repo_root, block), rows,
+    functional = build_ipos_functional_input(block, ipos._block_inventory_record(repo_root, block, snapshot_id=snapshot_id), rows,
                   domain=kind, materialized=True, candidate_requirement_rows=candidate_rows)
     findings = ["ipos_publication_failure:" + str(failure)]
     blockers = blocker_rows(block, findings, functional)

@@ -34,7 +34,8 @@ from dataclasses import replace
 
 def _write_docx(path: Path, paragraphs: list[str]) -> None:
     body = "".join(
-        '<w:p>' + ('<w:pPr><w:pStyle w:val="Heading3"/></w:pPr>' if text.startswith("#") else '')
+        '<w:p>' + (f'<w:pPr><w:pStyle w:val="Heading{len(text) - len(text.lstrip("#"))}"/></w:pPr>'
+                   if text.startswith("#") else '')
         + '<w:r><w:t>' + escape(text.lstrip("# ")) + '</w:t></w:r></w:p>' for text in paragraphs
     )
     document = (
@@ -81,6 +82,7 @@ class SpecificationDocumentContractTests(unittest.TestCase):
 
     def test_snapshot_admitted_narrative_uses_shared_input_without_inferred_fsm(self):
         from workflow_routing import build_ipos_functional_input, build_ipos_evidence_model, compose_ipos_overview, ipos_claim_preflight_findings
+        from validate_downstream_coherence import classify_descriptive_findings
         for domain in ("digital", "analog"):
             records = [{"record_id": "paragraph-1", "statement": "The Acquisition domain performs measurement.",
                         "mapped_block": "Core", "domain": domain, "snapshot_id": "selected",
@@ -96,10 +98,12 @@ class SpecificationDocumentContractTests(unittest.TestCase):
             self.assertEqual(supported[0].meaning.subject, "The Acquisition domain")
             self.assertNotIn("FSM", supported[0].meaning.subject)
             self.assertTrue(any(value.spans[0].record_id == "source-context:paragraph-2" for value in evidence.unresolved_contexts))
-            self.assertEqual(ipos_claim_preflight_findings(functional), [])
+            findings = classify_descriptive_findings(ipos_claim_preflight_findings(functional))
+            self.assertEqual(findings["hard_findings"], [])
+            self.assertTrue(findings["residuals"])
             sections, audit = compose_ipos_overview(functional)
-            self.assertIn("Acquisition domain", " ".join(text for values in sections.values() for text in values))
-            self.assertTrue(any(row.get("decision") == "selected" and "paragraph-1" in row.get("source_record_id", "") for row in audit))
+            self.assertNotIn("Acquisition domain", " ".join(text for values in sections.values() for text in values))
+            self.assertTrue(any(row.get("decision") == "projection_gap" and "paragraph-1" in row.get("source_record_id", "") for row in audit))
             paragraphs = ["# 1. Block overview"]
             for key, title in (("functionality", "1.1 Functionality"), ("scope", "1.2 Supported functions and scope"), ("internal_functions", "1.4 Supported block functions")):
                 if sections[key]:
@@ -111,11 +115,12 @@ class SpecificationDocumentContractTests(unittest.TestCase):
                 path.write_text(original, encoding="utf-8")
                 _write_docx(path.with_suffix(".docx"), paragraphs)
                 write_ipos_descriptive_audit(audit_path, audit)
-                self.assertEqual(validate_ipos_descriptive_output(path, audit_path, "Core", (), (), (), functional), [])
-                path.write_text(original.replace("Acquisition domain", "Routing domain"), encoding="utf-8")
+                self.assertEqual(classify_descriptive_findings(
+                    validate_ipos_descriptive_output(path, audit_path, "Core", (), (), (), functional))["hard_findings"], [])
+                path.write_text(original.replace("samples", "unapproved measurements"), encoding="utf-8")
                 self.assertTrue(validate_ipos_descriptive_output(path, audit_path, "Core", (), (), (), functional))
                 path.write_text(original, encoding="utf-8")
-                _write_docx(path.with_suffix(".docx"), [text.replace("Acquisition domain", "Routing domain") for text in paragraphs])
+                _write_docx(path.with_suffix(".docx"), [text.replace("samples", "unapproved measurements") for text in paragraphs])
                 self.assertTrue(validate_ipos_descriptive_output(path, audit_path, "Core", (), (), (), functional))
 
     def test_ipos_functional_architecture_summary_uses_supported_domains_not_setup(self):
@@ -156,7 +161,11 @@ class SpecificationDocumentContractTests(unittest.TestCase):
                     domain=domain)
                 sections, audit = compose_ipos_overview(functional)
                 main_summary = " ".join((*sections["functionality"], *sections["scope"]))
-                self.assertIn("acquire samples, process data, and store results", main_summary)
+                for phrase in ("acquires samples", "processes data", "stores results"):
+                    self.assertIn(phrase, main_summary)
+                self.assertEqual(sections["functionality"], [])
+                self.assertTrue(any(row.get("decision") == "projection_gap" and
+                                    "macro-purpose" in row.get("reason", "") for row in audit))
                 self.assertNotIn("CHANNEL_MODE", main_summary)
                 self.assertNotIn("interval", main_summary)
                 detail = " ".join(sections["internal_functions"])
@@ -190,10 +199,11 @@ class SpecificationDocumentContractTests(unittest.TestCase):
         sections, audit = compose_ipos_overview(functional)
         self.assertEqual(sections["internal_functions"], ["The interval between two acquisitions is defined in time slots."])
         self.assertNotIn("SAMPLE_INTERVAL", " ".join(value for values in sections.values() for value in values))
-        self.assertIn("store results", " ".join(sections["scope"]))
+        self.assertIn("stores results", " ".join(sections["scope"]))
         self.assertTrue(any(row["decision"] == "selected" and row["candidate_evidence_requirement_id"] == "interval" for row in audit))
 
     def test_ipos_final_architecture_validator_rejects_setup_invented_flow_and_changed_demotion(self):
+        from validate_downstream_coherence import classify_descriptive_findings
         functional = build_ipos_functional_input("Module",
             {"Function": "Acquire samples, process data, and store results", "Inputs": "samples", "Outputs": "results"},
             [{"source_req_id": "process", "statement": "When enabled, the Elaboration FSM shall process samples."},
@@ -213,16 +223,16 @@ class SpecificationDocumentContractTests(unittest.TestCase):
             _write_docx(path.with_suffix(".docx"), paragraphs)
             write_ipos_descriptive_audit(audit_path, audit)
             validate = lambda: validate_ipos_descriptive_output(path, audit_path, "Module", (), (), (), functional)
-            self.assertEqual(validate(), [])
+            self.assertEqual(classify_descriptive_findings(validate())["hard_findings"], [])
             path.write_text(original + "\nThe user selects CHANNEL_MODE.\n", encoding="utf-8")
-            self.assertTrue(validate())
+            self.assertTrue(classify_descriptive_findings(validate())["hard_findings"])
             path.write_text(original + "\nThe Elaboration FSM transfers results to the Routing FSM.\n", encoding="utf-8")
-            self.assertTrue(validate())
+            self.assertTrue(classify_descriptive_findings(validate())["hard_findings"])
             path.write_text(original, encoding="utf-8")
             changed = [dict(row) for row in audit]
             next(row for row in changed if row["decision"] == "demoted")["decision"] = "selected"
             write_ipos_descriptive_audit(audit_path, changed)
-            self.assertTrue(validate())
+            self.assertTrue(classify_descriptive_findings(validate())["hard_findings"])
 
     def test_all_block_claim_preflight_reports_every_failure_without_output_writes(self):
         from unittest.mock import patch
@@ -316,13 +326,24 @@ class SpecificationDocumentContractTests(unittest.TestCase):
         self.assertFalse(any(disposition.reason == "unmodeled_source_span" for disposition in plan.dispositions))
 
     def test_discourse_marker_does_not_become_functional_actor(self):
-        from workflow_routing import build_ipos_claim_plan, _ipos_evidence_semantic_findings
+        from dataclasses import replace
+        from workflow_routing import build_ipos_claim_plan, _ipos_evidence_semantic_findings, realize_descriptive_functional_claim
         functional = build_ipos_functional_input("Module", {"Function": "Control sampling", "Inputs": "samples", "Outputs": "results"},
             [{"source_req_id": "discourse", "statement": "In particular, the sampling phase shall be controlled by CONFIG_A and the sampled data shall be written in RESULT_A and RESULT_B."}], domain="digital")
         plan = build_ipos_claim_plan(functional)
-        subjects = [p.meaning.subject for p in plan.evidence.propositions if p.spans[0].record_id.startswith("requirement:")]
-        self.assertEqual(subjects, ["the sampling phase", "the sampled data"])
+        rendered = " ".join(realize_descriptive_functional_claim(claim) for claim in plan.claims
+                            if any(span.record_id.endswith(":discourse") for span in claim.spans))
+        self.assertEqual(rendered, "the sampling phase is controlled by CONFIG_A and "
+                         "the sampled data are written in RESULT_A and RESULT_B.")
         self.assertEqual(_ipos_evidence_semantic_findings(plan.evidence), [])
+        proposition = next(value for value in plan.evidence.propositions
+                           if value.spans[0].record_id.endswith(":discourse"))
+        changed = replace(proposition, meaning=replace(proposition.meaning,
+            objects=tuple(obj.replace("the sampled data", "the sampling phase")
+                          for obj in proposition.meaning.objects)))
+        mutated = replace(plan.evidence, propositions=tuple(
+            changed if value == proposition else value for value in plan.evidence.propositions))
+        self.assertTrue(_ipos_evidence_semantic_findings(mutated))
 
     def test_unsupported_member_does_not_drop_supported_same_context_meaning(self):
         from workflow_routing import build_ipos_claim_plan, ipos_claim_preflight_findings, _ipos_evidence_semantic_findings
@@ -345,14 +366,32 @@ class SpecificationDocumentContractTests(unittest.TestCase):
             self.assertEqual(_ipos_evidence_semantic_findings(plan.evidence), [])
 
     def test_recomposition_does_not_transfer_guards_across_alternatives(self):
-        from workflow_routing import build_ipos_claim_plan, _ipos_evidence_semantic_findings
-        for statement in ("When READY is high, controller shall process DATA, otherwise, if BUSY is high, sampler shall transfer INPUT.",
-                          "When READY is high, controller shall process DATA and after 10ms, sampler shall transfer INPUT."):
+        from dataclasses import replace
+        from workflow_routing import build_ipos_claim_plan, _ipos_evidence_semantic_findings, realize_descriptive_functional_claim
+        for statement, expected, before, after in (
+            ("When READY is high, controller shall process DATA, otherwise, if BUSY is high, sampler shall transfer INPUT.",
+             "When READY is high, controller processes DATA, otherwise, if BUSY is high, sampler transfers INPUT.",
+             "BUSY", "READY"),
+            ("When READY is high, controller shall process DATA and after 10ms, sampler shall transfer INPUT.",
+             "When READY is high, controller processes DATA and after 10ms, sampler transfers INPUT.",
+             "10ms", "20ms"),
+        ):
             functional = build_ipos_functional_input("Module", {"Function": "Control sampling", "Inputs": "samples", "Outputs": "results"},
                 [{"source_req_id": "branch", "statement": statement}], domain="digital")
             plan = build_ipos_claim_plan(functional)
-            self.assertTrue(plan.evidence.unresolved_contexts)
+            self.assertFalse(plan.evidence.unresolved_contexts)
             self.assertFalse(any(p.meaning.subject == "sampler" for p in plan.evidence.propositions))
+            rendered = " ".join(realize_descriptive_functional_claim(claim) for claim in plan.claims
+                                if any(span.record_id.endswith(":branch") for span in claim.spans))
+            self.assertEqual(rendered, expected)
+            self.assertEqual(_ipos_evidence_semantic_findings(plan.evidence), [])
+            proposition = next(value for value in plan.evidence.propositions
+                               if value.spans[0].record_id.endswith(":branch"))
+            changed = replace(proposition, meaning=replace(proposition.meaning,
+                objects=tuple(obj.replace(before, after) for obj in proposition.meaning.objects)))
+            mutated = replace(plan.evidence, propositions=tuple(
+                changed if value == proposition else value for value in plan.evidence.propositions))
+            self.assertTrue(_ipos_evidence_semantic_findings(mutated))
         functional = build_ipos_functional_input("Module", {"Function": "Control sampling", "Inputs": "samples", "Outputs": "results"},
             [{"source_req_id": "time", "statement": "20ms after RESET is low, if READY is high, the controller shall process DATA and the sampler shall transfer INPUT."}], domain="digital")
         plan = build_ipos_claim_plan(functional)
@@ -361,21 +400,30 @@ class SpecificationDocumentContractTests(unittest.TestCase):
 
     def test_recomposition_retains_common_guard_and_partial_formula_gap(self):
         from dataclasses import replace
-        from workflow_routing import build_ipos_claim_plan, _ipos_evidence_semantic_findings, ipos_claim_preflight_findings
+        from workflow_routing import (
+            build_ipos_claim_plan, _ipos_evidence_semantic_findings, ipos_claim_preflight_findings,
+            realize_descriptive_functional_claim,
+        )
         functional = build_ipos_functional_input("Module", {"Function": "Control sampling", "Inputs": "samples", "Outputs": "results"},
             [{"source_req_id": "joined", "statement": "When READY is high, the controller shall transfer DATA to OUTPUT and the sampler shall process INPUT."},
              {"source_req_id": "formula", "statement": "The configuration shall define the interval between acquisitions following this formula: result = input 2 value"}], domain="digital")
         plan = build_ipos_claim_plan(functional)
-        meanings = [p.meaning for p in plan.evidence.propositions if p.spans[0].record_id.startswith("requirement:")]
-        self.assertEqual(len(meanings), 3)
-        self.assertEqual([m.contexts[0].text for m in meanings[:2]], ["When READY is high"] * 2)
+        joined = [value for value in plan.evidence.propositions
+                  if value.spans[0].record_id.endswith(":joined")]
+        self.assertTrue(joined)
+        self.assertTrue(all(tuple(context.text for context in value.meaning.contexts)
+                            == ("When READY is high",) for value in joined))
+        rendered = " ".join(realize_descriptive_functional_claim(claim) for claim in plan.claims
+                            if any(span.record_id.endswith(":joined") for span in claim.spans))
+        self.assertEqual(rendered, "When READY is high, the controller transfers DATA to OUTPUT "
+                         "and the sampler processes INPUT.")
         self.assertEqual(len(plan.evidence.unresolved_contexts), 1)
         self.assertEqual(_ipos_evidence_semantic_findings(plan.evidence), [])
         self.assertEqual(ipos_claim_preflight_findings(functional), [])
         formula = next(value for value in plan.dispositions if value.reason == "nonprose_output_path:parameter")
         self.assertEqual(formula.decision, "excluded")
         self.assertIn("result = input 2 value", formula.spans[0].text)
-        proposition = next(p for p in plan.evidence.propositions if p.meaning.predicate == "process")
+        proposition = joined[0]
         mutated = replace(proposition, meaning=replace(proposition.meaning, contexts=()))
         changed = replace(plan.evidence, propositions=tuple(mutated if p == proposition else p for p in plan.evidence.propositions))
         self.assertTrue(_ipos_evidence_semantic_findings(changed))
@@ -412,7 +460,8 @@ class SpecificationDocumentContractTests(unittest.TestCase):
         from workflow_routing import build_ipos_claim_plan, realize_descriptive_functional_claim, _ipos_readback_section_findings
         functional = build_ipos_functional_input("Module", {"Function": "Control sampling", "Inputs": "samples", "Outputs": "results"},
             [{"source_req_id": "start", "statement": "The user shall start measurement writing register START_CONTROL at 1."}], domain="digital")
-        claim = next(value for value in build_ipos_claim_plan(functional).claims if value.role == "functions")
+        claim = next(value for value in build_ipos_claim_plan(functional).claims
+                     if any(span.record_id.endswith(":start") for span in value.spans))
         with patch("workflow_routing._ipos_grammatical_phrase", side_effect=lambda text, *args: text.replace("at 1", "at 2")):
             text = realize_descriptive_functional_claim(claim)
             self.assertIn("at 2", text)
@@ -443,7 +492,8 @@ class SpecificationDocumentContractTests(unittest.TestCase):
             [{"source_req_id": "start", "statement": "The user shall start measurement writing register START_CONTROL at 1."},
              {"source_req_id": "error", "statement": "When enabled, if the counter reach its limit, the Sequencer shall go into ERROR_STATE and raise an interrupt."},
              {"source_req_id": "effect", "statement": "When ready, TRIGGER shall be set high to start the ramp and go into RISING_STATE."}], domain="digital")
-        claims = [claim for claim in build_ipos_claim_plan(functional).claims if claim.role == "functions"]
+        claims = [claim for claim in build_ipos_claim_plan(functional).claims
+                  if any(span.record_id.startswith("requirement:") for span in claim.spans)]
         texts = [realize_descriptive_functional_claim(claim) for claim in claims]
         self.assertTrue(any("measurement by writing register START_CONTROL at 1" in text for text in texts))
         self.assertTrue(any("counter reaches its limit" in text and "and raises an interrupt" in text for text in texts))
@@ -537,6 +587,43 @@ class SpecificationDocumentContractTests(unittest.TestCase):
                 self.assertTrue(any("ipos_final_unmodeled_content:spec.md" in finding for finding in validate()))
                 self.assertTrue(any("ipos_final_unmodeled_content:spec.docx" in finding for finding in validate()))
 
+    def test_ipos_generators_share_navigation_formatting_and_preserve_requirements(self):
+        import re
+        from unittest.mock import Mock, patch
+        import generate_ipos_specs as generator
+        repo = Path(__file__).resolve().parents[1]
+        contract = Mock()
+        contract.descriptive_context.return_value = []
+        contract.shared_descriptive_context.return_value = []
+        for domain in ("digital", "analog"):
+            with self.subTest(domain=domain), tempfile.TemporaryDirectory() as directory:
+                captured = []
+                def capture(lines):
+                    captured.extend(generator.apply_unique_spec_heading_anchors.original(lines))
+                    raise RuntimeError("formatted-markdown-captured")
+                original = generator.apply_unique_spec_heading_anchors
+                row = {"mapped_block": "Module", "source_req_id": "source-one",
+                       "ipos_req_id": "IPOS-MODULE-001", "covers_upstream_req_id": "source-one",
+                       "requirement_statement": "Module shall process samples."}
+                with patch.object(generator, "resolve_downstream_contract", return_value=contract), \
+                        patch.object(generator, "_block_inventory_record", return_value={
+                            "Function": "Process samples.", "Inputs": "samples", "Outputs": "results"}), \
+                        patch.object(generator, "apply_unique_spec_heading_anchors", side_effect=capture) as formatter:
+                    formatter.original = original
+                    with self.assertRaisesRegex(RuntimeError, "formatted-markdown-captured"):
+                        generator._write_ipos_document(repo, {}, domain, "Module", Path(directory), "Module",
+                                                       [row], "approved-synthetic", candidate_requirement_rows=[row])
+                index = next(position for position, line in enumerate(captured)
+                             if re.fullmatch(r"#### \*\*List of figures\*\* \{#[^}]+\}", line))
+                navigation = next(position for position, line in enumerate(captured)
+                                  if re.match(r"^### \*\*0\.2\b", line))
+                self.assertLess(navigation, index)
+                self.assertTrue(all(re.match(r"^#{1,6} \*\*.+\*\*(?: \{#[^}]+\})?$", line)
+                                    for line in captured if re.match(r"^#{1,6}\s", line)))
+                self.assertEqual(captured.count(row["requirement_statement"]), 1)
+                self.assertEqual(captured.count("Covers: source-one"), 1)
+                self.assertEqual(captured.count("[End]"), 1)
+
     def test_generator_refuses_unresolved_claim_before_writing_artifacts(self):
         from unittest.mock import patch
         from generate_ipos_specs import _write_ipos_document
@@ -573,6 +660,9 @@ class SpecificationDocumentContractTests(unittest.TestCase):
             self.assertFalse(output.exists())
 
     def test_ipos_contract_checks_are_independent_and_allow_bounded_paraphrase(self):
+        import workflow_routing as routing
+        from unittest.mock import patch
+
         functional = build_ipos_functional_input("Module",
             {"Function": "Coordinate acquisition", "Inputs": "samples", "Outputs": "results"},
             [{"source_req_id": "one", "statement": "When ENABLED_STATE is active, Coordinator shall comprise Receiver and Sender."}],
@@ -598,7 +688,9 @@ class SpecificationDocumentContractTests(unittest.TestCase):
             write_ipos_descriptive_audit(audit, rows)
             units = build_ipos_semantic_units(functional, sections, rows)
             write_materialization_audit(root / "materialization_audit.json", "IPOS", build_ipos_normalized_records(functional), units, markdown, docx)
-            report = ipos_document_contract_report(root, markdown, audit, functional)
+            with patch.object(routing, "build_ipos_claim_plan", wraps=routing.build_ipos_claim_plan) as build_plan:
+                report = ipos_document_contract_report(root, markdown, audit, functional)
+            build_plan.assert_called_once_with(functional)
             self.assertEqual(report["status"], "PASS", report)
             self.assertEqual(set(report["checks"]), {"semantic_fidelity", "publication_quality", "materialization"})
             markdown.write_text(markdown.read_text(encoding="utf-8").replace("ENABLED_STATE", "enabled_state"), encoding="utf-8")
@@ -607,14 +699,15 @@ class SpecificationDocumentContractTests(unittest.TestCase):
             self.assertEqual(report["checks"]["materialization"]["status"], "FAIL")
             self.assertEqual(report["checks"]["publication_quality"]["status"], "PASS")
 
-    def test_ipos_actual_readback_retains_bare_identifiers_and_function_initial_case(self):
+    def test_ipos_actual_readback_retains_bare_identifiers_and_reports_unparsed_function(self):
         from workflow_routing import build_ipos_claim_plan, _ipos_readback_section_findings
         functional = build_ipos_functional_input("Module",
             {"Function": "DSP processing of samples", "Inputs": "samples", "Outputs": "results"},
             [{"source_req_id": "one", "statement": "When READY is active, Coordinator shall write samples to FIFO."}],
             domain="digital")
         sections, rows = compose_ipos_overview(functional)
-        self.assertIn("DSP processing", sections["functionality"][0])
+        self.assertEqual(sections["functionality"], [])
+        self.assertTrue(any(row["decision"] == "projection_gap" for row in rows))
         claim = next(value for value in build_ipos_claim_plan(functional).claims if value.role == "functions")
         actual = "Coordinator writes samples to FIFO when READY is active."
         self.assertEqual(_ipos_readback_section_findings(actual, (claim,)), [])
@@ -820,6 +913,36 @@ class SpecificationDocumentContractTests(unittest.TestCase):
             _write_docx(docx, ["Coordinates the approved ADC acquisition flow."])
             write_materialization_audit(audit, "IPOS", records, units, markdown, docx)
             self.assertEqual(validate_materialization_chain(audit, "IPOS", records, markdown, docx), [])
+
+    def test_embedded_contract_reuse_checks_current_text_and_isolates_results(self):
+        from unittest.mock import patch
+        import spec_document_contract as contract
+
+        text = "```yaml ipos-document-contract\ndocument_type: IPOS\nversion: 1\npolicy: {rule: strict}\n```\n"
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "contract.md"
+            path.write_text(text, encoding="utf-8")
+
+            @contract.reuse_embedded_contract_parsing
+            def validate_twice():
+                first = contract.load_embedded_document_contract(path, "IPOS")
+                first["policy"]["rule"] = "changed by a caller"
+                second = contract.load_embedded_document_contract(path, "IPOS")
+                self.assertEqual(second["policy"], {"rule": "strict"})
+                path.write_text(text.replace("strict", "updated"), encoding="utf-8")
+                third = contract.load_embedded_document_contract(path, "IPOS")
+                self.assertEqual(third["policy"], {"rule": "updated"})
+                self.assertNotEqual(second["sha256"], third["sha256"])
+                path.write_text(text.replace("version: 1", "version: 1\nversion: 2"), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "Duplicate IPOS contract key"):
+                    contract.load_embedded_document_contract(path, "IPOS")
+
+            with patch.object(contract.yaml, "load", wraps=contract.yaml.load) as parse:
+                validate_twice()
+                self.assertEqual(parse.call_count, 3)
+                path.write_text(text, encoding="utf-8")
+                contract.load_embedded_document_contract(path, "IPOS")
+                self.assertEqual(parse.call_count, 4)
 
 
 if __name__ == "__main__":

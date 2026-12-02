@@ -18,19 +18,28 @@ from pathlib import Path
 from repo_paths import portable_repo_path, resolve_repo_path
 import re
 import subprocess
+from process_launch import run_background
 import sys
 from collections import Counter, defaultdict
 from typing import Dict, List, Set
 from openpyxl import Workbook, load_workbook
-from mapping_review_sync import sync_mapping_workbook_to_csv, write_descriptive_review_sheet
+from mapping_review_sync import (
+    REVIEW_TEXT_FIELDS, apply_review_color_rules, review_color_fills,
+    sync_mapping_workbook_to_csv, write_descriptive_review_sheet,
+)
 from openpyxl.worksheet.datavalidation import DataValidation
 from openpyxl.styles import Alignment, Font, PatternFill, Protection
-from openpyxl.formatting.rule import FormulaRule
 from openpyxl.utils import get_column_letter
 from workflow_routing import source_parent_title
+from source_table_requirements import is_interconnect_memory_map_metadata
 from requirement_corpus import authoritative_corpus_path
+from ingest_primary_canonical import synchronize_primary_source_tables
 from canonical_store import connect
-from stage1_descriptive_evidence import extract_indexed_descriptive_candidates
+from approved_snapshot_resolver import resolve_complete_authoritative_input
+from stage1_descriptive_evidence import (
+    extract_cached_descriptive_candidates, refresh_cached_descriptive_records, stage_descriptive_owner_review,
+    complete_reviewed_inventory_sections,
+)
 
 
 PROJECT_CONTEXT = Path("config/project_context.json")
@@ -190,6 +199,51 @@ def _normalized_req_id(row: Dict[str, str]) -> str:
     return (row.get("source_req_id") or row.get("id") or "").strip()
 
 
+def _resolve_canonical_review_text_overrides(
+    repo_root: Path,
+    requirements: List[Dict[str, str]],
+    snapshot_id: str,
+) -> Dict[str, Dict[str, str]]:
+    context_path = repo_root / PROJECT_CONTEXT
+    context = json.loads(context_path.read_text(encoding="utf-8")) if context_path.exists() else {}
+    project_id = str(context.get("project_name") or repo_root.name)
+    snapshot_input, selection = resolve_complete_authoritative_input(
+        repo_root, "stage2", project_id=project_id, snapshot_id=snapshot_id,
+    )
+    selected_snapshot_id = str(selection.get("selected_snapshot_id") or "")
+    if selected_snapshot_id != snapshot_id:
+        raise ValueError(f"Requested text baseline {snapshot_id} resolved as {selected_snapshot_id!r}.")
+
+    canonical_by_source: Dict[str, Dict[str, str]] = {}
+    ambiguous_sources = set()
+    for canonical in snapshot_input.rows:
+        source_id = str(canonical.get("source_req_id") or "").strip()
+        canonical_id = str(canonical.get("canonical_id") or "").strip()
+        if not source_id or not canonical_id or source_id not in snapshot_input.source_links.get(canonical_id, ()):
+            continue
+        if source_id in canonical_by_source and canonical_by_source[source_id]["canonical_id"] != canonical_id:
+            ambiguous_sources.add(source_id)
+        canonical_by_source[source_id] = canonical
+
+    overrides: Dict[str, Dict[str, str]] = {}
+    for row in requirements:
+        source_id = _normalized_req_id(row)
+        canonical = canonical_by_source.get(source_id)
+        if not source_id or source_id in ambiguous_sources or canonical is None:
+            continue
+        historical_text = str(row.get("requirement_statement") or "")
+        canonical_text = str(canonical.get("requirement_statement") or "")
+        if not historical_text or len(canonical_text) <= len(historical_text) or not canonical_text.startswith(historical_text):
+            continue
+        overrides[source_id] = {
+            "requirement_statement": canonical_text,
+            "canonical_requirement_id": str(canonical["canonical_id"]),
+            "canonical_revision_id": str(canonical["revision_id"]),
+            "snapshot_id": selected_snapshot_id,
+        }
+    return overrides
+
+
 def _normalize_text(text: str) -> str:
     return re.sub(r"\s+", " ", (text or "").strip())
 
@@ -310,6 +364,8 @@ def _preview_blocks_for_requirement(
 ) -> List[str]:
     if not profile_block_defs:
         return candidate_blocks or ["Unassigned"]
+    if is_interconnect_memory_map_metadata(row.get("source_table_metadata_json")):
+        return ["Unassigned"]
     source = (row.get("source") or "").strip().lower()
     req_id = _normalized_req_id(row)
     matrix_context = " ".join(
@@ -495,6 +551,7 @@ def _write_mapping_preview(
     supplementary_review: Dict[str, Dict[str, str]],
     approved_classifications: Dict[str, str],
     source_section_aliases: Dict[str, List[str]],
+    canonical_text_overrides: Dict[str, Dict[str, str]] | None = None,
 ) -> None:
     rows: List[List[str]] = []
     for block_name in sorted(preview_owner_ids, key=str.lower):
@@ -510,7 +567,12 @@ def _write_mapping_preview(
             outputs = "N/A"
         for req_id in req_ids:
             row = requirements_by_id.get(req_id, {})
-            statement = _normalize_text(row.get("requirement_statement", ""))
+            text_override = (canonical_text_overrides or {}).get(req_id, {})
+            statement = (
+                text_override["requirement_statement"]
+                if text_override
+                else _normalize_text(row.get("requirement_statement", ""))
+            )
             source = _normalize_text(row.get("source", ""))
             review_meta = supplementary_review.get(req_id, {})
             classification = (
@@ -525,10 +587,16 @@ def _write_mapping_preview(
             if approved_classification not in {"Analog", "Digital", "System"}:
                 approved_classification = "System"
             if is_source_context:
-                paragraph = (
-                    f"Retain {req_id} under source parent paragraph '{block_name}' pending reviewer block ownership decision: "
-                    f"{statement}"
-                )
+                if is_interconnect_memory_map_metadata(row.get("source_table_metadata_json")):
+                    paragraph = (
+                        f"Review {req_id} as a top-level interconnect memory-map requirement for Digital classification "
+                        f"and DRS ownership; no block owner is proposed: {statement}"
+                    )
+                else:
+                    paragraph = (
+                        f"Retain {req_id} under source parent paragraph '{block_name}' pending reviewer block ownership decision: "
+                        f"{statement}"
+                    )
             else:
                 paragraph = (
                     f"The {block_name} block shall implement the source-backed behavior described by {req_id}: "
@@ -594,6 +662,10 @@ def _write_mapping_preview(
                     review_meta.get("supplementary_source_spec", ""),
                     review_meta.get("supplementary_source_page", ""),
                     review_meta.get("supplementary_source_chunk_id", ""),
+                    row.get("source_table_metadata_json", ""),
+                    "",
+                    text_override.get("snapshot_id", ""),
+                    text_override.get("canonical_revision_id", ""),
                 ]
             )
     _write_csv(
@@ -627,6 +699,10 @@ def _write_mapping_preview(
             "supplementary_source_spec",
             "supplementary_source_page",
             "supplementary_source_chunk_id",
+            "source_table_metadata_json",
+            "prior_review_decision",
+            "canonical_text_snapshot_id",
+            "canonical_text_revision_id",
         ],
         rows,
     )
@@ -678,6 +754,7 @@ def _prefill_mapping_allocations(
             "lineage_candidate_parent_req_ids",
             "owning_domain",
             "reviewer_notes",
+            "prior_review_decision",
         ):
             if (
                 prior_block_is_concrete
@@ -685,11 +762,35 @@ def _prefill_mapping_allocations(
                 and (prior.get(field) or "").strip()
             ):
                 row[field] = prior[field]
-        prior_decision = (prior.get("review_decision") or "").strip() if prior_block_is_concrete else "pending_review"
-        if prior_decision:
-            row["review_decision"] = prior_decision
-        elif (row.get("review_decision") or "").strip().casefold() in {"", "pending"}:
+        canonical_revision_id = (row.get("canonical_text_revision_id") or "").strip()
+        canonical_snapshot_id = (row.get("canonical_text_snapshot_id") or "").strip()
+        prior_reviewed_same_text = (
+            canonical_revision_id
+            and canonical_snapshot_id
+            and prior.get("canonical_text_revision_id") == canonical_revision_id
+            and prior.get("canonical_text_snapshot_id") == canonical_snapshot_id
+            and prior.get("requirement_statement") == row.get("requirement_statement")
+        )
+        if canonical_revision_id and not prior_reviewed_same_text:
+            row["prior_review_decision"] = (
+                (prior.get("prior_review_decision") or "").strip()
+                or (prior.get("review_decision") or "").strip()
+            )
             row["review_decision"] = "pending_review"
+        else:
+            if not row.get("prior_review_decision"):
+                row["prior_review_decision"] = (prior.get("prior_review_decision") or "").strip()
+            prior_decision = (prior.get("review_decision") or "").strip() if prior_block_is_concrete else "pending_review"
+            if prior_decision:
+                row["review_decision"] = prior_decision
+            elif (row.get("review_decision") or "").strip().casefold() in {"", "pending"}:
+                row["review_decision"] = "pending_review"
+            if (
+                not canonical_revision_id
+                and prior.get("requirement_statement") == row.get("requirement_statement")
+            ):
+                row["canonical_text_snapshot_id"] = (prior.get("canonical_text_snapshot_id") or "").strip()
+                row["canonical_text_revision_id"] = (prior.get("canonical_text_revision_id") or "").strip()
         source = (row.get("source") or "").casefold()
         block = (row.get("approved_block") or "").strip()
         classification = (row.get("approved_classification") or "").casefold()
@@ -698,6 +799,9 @@ def _prefill_mapping_allocations(
         if "xbar connection matrix" in source:
             decision = "top_digital_architecture"
             rationale = "Digital source-to-destination connection contract between architectural blocks; owned by DRS."
+        elif is_interconnect_memory_map_metadata(row.get("source_table_metadata_json")):
+            decision = "top_digital_architecture"
+            rationale = "Source-ID-bearing top-level interconnect memory map; retain native address/block/access fields and route to DRS."
         elif classification == "digital" and block:
             concrete_block = _is_concrete_profile_entity(block, profile_block_defs)
             if concrete_block and any(term in source for term in ("time slot", "select channel", "select division", "configure adc", "general config", "ppg frames", "select operative mode", "check data", "soft reset")):
@@ -763,7 +867,7 @@ def _write_mapping_preview_markdown(csv_path: Path) -> None:
     csv_path.with_suffix(".md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def _write_mapping_workbook(csv_path: Path) -> Path:
+def _write_mapping_workbook(csv_path: Path, *, source_inventory_blocks: List[str] | None = None) -> Path:
     """Create the editable workbook paired with the authoritative review CSV."""
     with csv_path.open("r", encoding="utf-8-sig", newline="") as handle:
         rows = list(csv.reader(handle))
@@ -784,6 +888,19 @@ def _write_mapping_workbook(csv_path: Path) -> Path:
         cell.fill = header_fill
         cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
     headers = [str(cell.value or "").strip() for cell in worksheet[1]]
+    for field in REVIEW_TEXT_FIELDS:
+        if field not in headers:
+            continue
+        index = headers.index(field)
+        for row_number, row in enumerate(rows[1:], start=2):
+            value = row[index]
+            cell = worksheet.cell(row_number, index + 1)
+            if cell.value != value:
+                raise ValueError(
+                    f"Cannot export {worksheet.title}!{cell.coordinate} ({field}): "
+                    f"XLSX changed the generated text ({len(value)} chars)."
+                )
+            cell.data_type = "s"
     editable_fields = {
         "approved_classification",
         "review_decision",
@@ -798,8 +915,7 @@ def _write_mapping_workbook(csv_path: Path) -> Path:
         "owning_domain",
         "reviewer_notes",
     }
-    approved_fill = PatternFill("solid", fgColor="C6EFCE")
-    pending_fill = PatternFill("solid", fgColor="FFC7CE")
+    approved_fill, pending_fill = review_color_fills()
     decision_column_letter = get_column_letter(headers.index("review_decision") + 1) if "review_decision" in headers else ""
     for row in worksheet.iter_rows(min_row=2):
         row_decision = str(row[headers.index("review_decision")].value or "").strip().casefold() if "review_decision" in headers else ""
@@ -825,42 +941,15 @@ def _write_mapping_workbook(csv_path: Path) -> Path:
         target_column = get_column_letter(headers.index("owning_target") + 1)
         rationale_column = get_column_letter(headers.index("allocation_rationale") + 1)
         lineage_column = get_column_letter(headers.index("lineage_mode") + 1)
-        approved_formula = (
-            f'AND(${decision_column_letter}2="approved",'
-            f'OR(${classification_column}2="Analog",${classification_column}2="Digital",${classification_column}2="System"),'
-            f'${block_column}2<>"",'
-            f'OR(${allocation_column}2="system_level",${allocation_column}2="top_digital_architecture",'
-            f'${allocation_column}2="top_analog_architecture",${allocation_column}2="block_local_digital",'
-            f'${allocation_column}2="block_local_analog",${allocation_column}2="descriptive_only"),'
-            f'OR(AND(${allocation_column}2="system_level",${target_column}2="SRS"),'
-            f'AND(${allocation_column}2="top_digital_architecture",${target_column}2="DRS"),'
-            f'AND(${allocation_column}2="top_analog_architecture",${target_column}2="ARS"),'
-            f'AND(${allocation_column}2="block_local_digital",${target_column}2="Digital IPOS"),'
-            f'AND(${allocation_column}2="block_local_analog",${target_column}2="Analog IPOS"),'
-            f'AND(${allocation_column}2="descriptive_only",${target_column}2="none")),'
-            f'${rationale_column}2<>"",LEFT(${rationale_column}2,16)<>"REVIEW_REQUIRED:",'
-            f'${lineage_column}2<>"",'
-            f'NOT(AND(OR(${block_column}2="System",${block_column}2="Digital",${block_column}2="Analog"),'
-            f'${block_column}2<>${classification_column}2)))'
-        )
-        not_approved_formula = f'NOT({approved_formula})'
-        for field_name in editable_fields:
-            field_column = get_column_letter(headers.index(field_name) + 1)
-            field_range = f"{field_column}2:{field_column}{worksheet.max_row}"
-            worksheet.conditional_formatting.add(
-                field_range,
-                FormulaRule(formula=[approved_formula], fill=approved_fill, stopIfTrue=True),
-            )
-            worksheet.conditional_formatting.add(
-                field_range,
-                FormulaRule(formula=[not_approved_formula], fill=pending_fill),
-            )
+        from mapping_review_sync import architecture_review_approved_formula
+        approved_formula = architecture_review_approved_formula(headers)
+        apply_review_color_rules(worksheet, editable_fields, approved_formula)
     for column in worksheet.columns:
         width = min(max(len(str(cell.value or "")) for cell in column) + 2, 60)
         worksheet.column_dimensions[get_column_letter(column[0].column)].width = max(width, 12)
     worksheet.row_dimensions[1].height = 30
 
-    approved_blocks = []
+    approved_blocks = list(source_inventory_blocks or [])
     approved_block_list = csv_path.parents[0] / "approved_block_list.xlsx"
     if approved_block_list.exists():
         reference_workbook = load_workbook(approved_block_list, read_only=True, data_only=True)
@@ -949,6 +1038,9 @@ def _write_mapping_workbook(csv_path: Path) -> Path:
         requirement_id = str(record.get("requirement_id") or "").strip()
         baseline_rows[requirement_id] = row_index
         baseline.append([record.get(field_name, "") for field_name in baseline_headers])
+        for field in REVIEW_TEXT_FIELDS:
+            if field in headers:
+                baseline.cell(row_index, headers.index(field) + 1).data_type = "s"
     baseline.sheet_state = "hidden"
     if "approved_block" in headers:
         block_column = get_column_letter(headers.index("approved_block") + 1)
@@ -1132,11 +1224,18 @@ def _write_architecture_profile_draft(
     summary_csv: Path,
     profile_path: Path,
     prior_traceability_path: Path,
+    canonical_text_overrides: Dict[str, Dict[str, str]] | None = None,
 ) -> None:
     """Create a reviewer-owned Stage 2A profile draft from Stage 0/1 evidence."""
     ontology_rows = _read_csv_optional(ontology_links_path)
     semantic_issues = _parse_semantic_issues(semantic_issues_path)
-    profile_block_defs = _read_profile_block_defs(profile_path)
+    from descriptive_text_origin import registered_contexts, verified_inventory_text
+
+    cached_contexts = registered_contexts(summary_csv.parents[2])
+    profile_block_defs = {
+        name: verified_inventory_text(definition, cached_contexts)
+        for name, definition in _read_profile_block_defs(profile_path).items()
+    }
     profile_source_section_aliases = _read_profile_source_section_aliases(profile_path)
     source_matrix_edges = _read_source_matrix_edges(
         summary_csv.parent / "source_matrix_edges.csv"
@@ -1275,6 +1374,87 @@ def _write_architecture_profile_draft(
     final_summary_dir = draft_path.parent
     mapping_preview_path = final_summary_dir / "architecture_mapping_preview.csv"
     mapping_workbook_path = mapping_preview_path.with_suffix(".xlsx")
+    repo_root = summary_csv.parents[2]
+    validation_mode = (repo_root / "config" / "validation_mode.json").exists()
+    figure_rows = []
+    previous_descriptive_context = None
+    previous_destination_rows = []
+    standard_destination_rows = None
+    trial_profile = None
+    preserve_standard_review = False
+    if mapping_workbook_path.exists():
+        from graphical_evidence_pilot import _read_review_rows
+        figure_rows = _read_review_rows(mapping_workbook_path)
+        from mapping_review_sync import (
+            DESCRIPTIVE_SHEET, DESTINATIONS_SHEET, _read_destination_rows, reviewed_descriptive_context,
+        )
+        with mapping_workbook_path.open("rb") as handle:
+            previous_workbook = load_workbook(handle, read_only=True)
+            try:
+                preserve_standard_review = not validation_mode and DESCRIPTIVE_SHEET in previous_workbook.sheetnames
+                if preserve_standard_review and DESTINATIONS_SHEET in previous_workbook.sheetnames:
+                    from descriptive_review_proposals import PROPOSAL_FIELDS
+
+                    rows = iter(previous_workbook[DESTINATIONS_SHEET].values)
+                    if list(next(rows, ())) != list(PROPOSAL_FIELDS):
+                        raise ValueError("Cannot preserve Standard destinations: review columns changed.")
+                    standard_destination_rows = list(rows)
+            finally:
+                previous_workbook.close()
+        if preserve_standard_review and not draft_path.is_file():
+            raise ValueError("Existing descriptive review requires its matching architecture draft.")
+        if (validation_mode and draft_path.exists()) or preserve_standard_review:
+            review_profile = profile_path
+            if validation_mode:
+                review_profile = repo_root / "config" / "stage2_mirco_arc_profile.json"
+            trial_profile = json.loads(review_profile.read_text(encoding="utf-8"))
+            previous_draft = json.loads(draft_path.read_text(encoding="utf-8"))
+            previous_descriptive_context = reviewed_descriptive_context(
+                mapping_workbook_path, previous_draft, trial_profile, for_proposals=True, for_refresh=True,
+            )
+            if preserve_standard_review and previous_descriptive_context is None:
+                raise ValueError("Existing descriptive review is not backed by the architecture draft.")
+            if validation_mode and previous_descriptive_context:
+                with mapping_workbook_path.open("rb") as handle:
+                    previous_workbook = load_workbook(handle, data_only=False)
+                    try:
+                        if DESTINATIONS_SHEET in previous_workbook.sheetnames:
+                            grouped = _read_destination_rows(previous_workbook, {
+                                record["record_id"]: record for record in previous_descriptive_context["records"]
+                            })
+                            previous_destination_rows = [row for rows in grouped.values() for row in rows]
+                    finally:
+                        previous_workbook.close()
+    from descriptive_text_origin import RULE, preserve_reviewed_source_blocks
+
+    native_candidates = extract_cached_descriptive_candidates(summary_csv.parents[2], contexts=cached_contexts)
+    descriptive_context = {
+        "version": 1, "records": native_candidates, "extraction_findings": [], "origin_rule": RULE,
+    }
+    if preserve_standard_review:
+        descriptive_context = previous_descriptive_context
+    elif previous_descriptive_context:
+        descriptive_context["records"] = refresh_cached_descriptive_records(
+            summary_csv.parents[2], previous_descriptive_context["records"], native_candidates,
+            contexts=cached_contexts,
+        )
+    elif profile_path.exists():
+        retained_context = json.loads(profile_path.read_text(encoding="utf-8")).get("governed_source_context", {})
+        if retained_context.get("records"):
+            descriptive_context["records"] = refresh_cached_descriptive_records(
+                summary_csv.parents[2], retained_context["records"], native_candidates, contexts=cached_contexts,
+            )
+    inventory_audit = preserve_reviewed_source_blocks(
+        summary_csv.parents[2], block_defs, profile_block_defs, descriptive_context["records"],
+        contexts=cached_contexts,
+    )
+    if not preserve_standard_review:
+        descriptive_context["records"] = complete_reviewed_inventory_sections(
+            descriptive_context["records"], native_candidates, inventory_audit,
+        )
+    restored_blocks = [entry["block"] for entry in inventory_audit
+                       if entry["status"] == "restored_source_backed_inventory"]
+    preview_block_defs.update({owner: block_defs[owner] for owner in restored_blocks})
     if mapping_workbook_path.exists() and mapping_preview_path.exists():
         sync_mapping_workbook_to_csv(mapping_workbook_path, mapping_preview_path)
     existing_mapping_metadata = _read_existing_mapping_metadata(mapping_preview_path)
@@ -1299,6 +1479,7 @@ def _write_architecture_profile_draft(
         _read_supplementary_review(summary_csv.parents[2], approved_classifications),
         approved_classifications,
         profile_source_section_aliases,
+        canonical_text_overrides,
     )
     filled_count, review_count = _prefill_mapping_allocations(
         mapping_preview_path,
@@ -1307,7 +1488,7 @@ def _write_architecture_profile_draft(
     )
     print(f"[INFO] Allocation prefill: {filled_count} deterministic rows; {review_count} rows remain for user review")
     _write_mapping_preview_markdown(mapping_preview_path)
-    workbook_path = _write_mapping_workbook(mapping_preview_path)
+    workbook_path = _write_mapping_workbook(mapping_preview_path, source_inventory_blocks=restored_blocks)
     if workbook_path != mapping_preview_path.with_suffix(".xlsx"):
         print(f"[WARN] Mapping review workbook was locked; wrote editable copy to {workbook_path.as_posix()}")
     mapping_preview_hash = _sha256_file(mapping_preview_path)
@@ -1342,6 +1523,7 @@ def _write_architecture_profile_draft(
             ],
         },
         "block_defs": block_defs,
+        "source_inventory_audit": inventory_audit,
         "source_section_aliases": {},
         "mapping_rules": {
             owner: [owner.lower()]
@@ -1374,38 +1556,95 @@ def _write_architecture_profile_draft(
         },
     }
     repo_root = summary_csv.parents[2]
-    index_path = repo_root / "artifacts/stage1_requirements/integrated_ocr_index.csv"
-    if not index_path.exists():
-        index_path = summary_csv.parent / "ocr_extracts/index.csv"
-    descriptive_context = {"version": 1, "records": [], "extraction_findings": []}
-    if index_path.exists():
-        try:
-            source_context = {}
-            with index_path.open(encoding="utf-8-sig", newline="") as handle:
-                indexed_rows = list(csv.DictReader(handle))
-            for indexed_row in indexed_rows:
-                text_path = Path(indexed_row["text_file"])
-                if not text_path.is_absolute():
-                    text_path = index_path.parent / text_path
-                metadata_path = text_path.parent.parent / "source_metadata.json"
-                if metadata_path.is_file():
-                    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
-                    source_context[indexed_row["source_file"]] = {
-                        "source_revision": str(metadata.get("source_revision") or ""),
-                        "ingestion_id": str(metadata.get("ingestion_id") or ""),
-                    }
-            candidates = extract_indexed_descriptive_candidates(index_path, source_context=source_context)
-            descriptive_context["records"] = [dict(record, review_decision="pending",
-                                                    mapped_block="", domain="", review_rationale="")
-                                               for record in candidates]
-        except (OSError, ValueError, KeyError) as exc:
-            descriptive_context["extraction_findings"].append(str(exc))
+    from descriptive_text_origin import inventory_origin, DescriptiveOriginError, SOURCE_INVENTORY_RULE
+
     draft["governed_source_context"] = descriptive_context
+    if not preserve_standard_review:
+        descriptive_context["records"] = stage_descriptive_owner_review(
+            descriptive_context["records"], draft["block_defs"],
+        )
+    for owner, definition in draft["block_defs"].items():
+        if owner == "Unassigned":
+            continue
+        if definition.get("inventory_discovery_rule") == SOURCE_INVENTORY_RULE:
+            continue
+        try:
+            origin = inventory_origin(definition, cached_contexts)
+        except DescriptiveOriginError:
+            local = [
+                record for record in descriptive_context["records"]
+                if record.get("mapped_block") == owner and record.get("origin_status") == "VERIFIED_CACHED_NATIVE_TEXT"
+                and record.get("review_decision") == "approved"
+            ]
+            definition["previous_function_review"] = str(definition.get("function", ""))
+            definition["function"] = "; ".join(dict.fromkeys(record["statement"] for record in local))
+            if not definition["function"]:
+                definition["function_origin_status"] = "NOT_CHECKED_NO_VERIFIED_FUNCTION"
+                continue
+            origin = inventory_origin(definition, cached_contexts)
+        definition["function_origin_json"] = json.dumps(origin, sort_keys=True)
+        definition["function_origin_status"] = "VERIFIED_CACHED_NATIVE_TEXT"
+    if figure_rows:
+        from graphical_evidence_pilot import _write_review_sheet, prepare_descriptive_reuse
+        format_path = workbook_path.parent / "figure_format_review.json"
+        formats = json.loads(format_path.read_text(encoding="utf-8"))["formats"] if format_path.exists() else None
+        _write_review_sheet(workbook_path, figure_rows, formats)
+        if validation_mode:
+            reuse = prepare_descriptive_reuse(repo_root, workbook_path)
+            for record in reuse["governed_source_context"]["records"]:
+                if record["record_id"] in reuse["eligible_record_ids"]:
+                    descriptive_context["records"].append(record)
+    from stage1_descriptive_evidence import audit_descriptive_source_context
+
+    draft["descriptive_source_audit"] = audit_descriptive_source_context(
+        repo_root, descriptive_context["records"], native_candidates,
+    )
+    draft["descriptive_source_audit_rule"] = "native-descriptive-source-v1"
     draft_path.parent.mkdir(parents=True, exist_ok=True)
     draft_hash = _draft_review_sha256(draft)
     draft["review_package"]["draft_profile_sha256"] = draft_hash
     draft_path.write_text(json.dumps(draft, indent=2) + "\n", encoding="utf-8")
-    write_descriptive_review_sheet(workbook_path, draft)
+    audit_report = write_descriptive_review_sheet(workbook_path, draft)
+    if audit_report is not None:
+        print("[REPORT] Open Review Audit Report: " + str(audit_report.resolve()))
+    if standard_destination_rows is not None:
+        review_workbook = load_workbook(workbook_path)
+        try:
+            destinations = review_workbook[DESTINATIONS_SHEET]
+            styles = [cell._style for cell in destinations[2]]
+            destinations.delete_rows(2, destinations.max_row)
+            for row in standard_destination_rows:
+                destinations.append(row)
+                for cell, style in zip(destinations[destinations.max_row], styles):
+                    cell._style = style
+            destinations.auto_filter.ref = destinations.dimensions
+            for validation in destinations.data_validations.dataValidation:
+                validation.sqref = f"L2:L{max(2, destinations.max_row)}"
+            from mapping_review_sync import apply_destination_review_color_rules
+
+            apply_destination_review_color_rules(review_workbook)
+            review_workbook.save(workbook_path)
+        finally:
+            review_workbook.close()
+    if preserve_standard_review:
+        reviewed_descriptive_context(workbook_path, draft, trial_profile, for_proposals=True, for_refresh=True)
+    elif previous_descriptive_context and trial_profile:
+        from descriptive_review_proposals import refresh_destination_proposals, PROPOSAL_FIELDS
+        from mapping_review_sync import _review_catalogue, DESTINATIONS_SHEET
+        review_workbook = load_workbook(workbook_path)
+        try:
+            rows = refresh_destination_proposals(
+                descriptive_context["records"], previous_destination_rows,
+                trial_profile, _review_catalogue(review_workbook),
+                previous_descriptive_context["records"],
+            )
+            destinations = review_workbook[DESTINATIONS_SHEET]
+            destinations.delete_rows(2, destinations.max_row)
+            for record in rows:
+                destinations.append([str(record.get(field, "")) for field in PROPOSAL_FIELDS])
+            review_workbook.save(workbook_path)
+        finally:
+            review_workbook.close()
 
     _write_csv(
         final_summary_dir / "architecture_profile_requirements_summary.csv",
@@ -1610,12 +1849,20 @@ def main() -> int:
     context = json.loads(context_path.read_text(encoding="utf-8")) if context_path.exists() else {}
 
     guard_cmd = [sys.executable, "scripts/guard_stage2_plus_spec_independence.py", "--quiet"]
-    guard_rc = subprocess.run(guard_cmd, cwd=repo_root).returncode
+    guard_rc = run_background(guard_cmd, cwd=repo_root).returncode
     if guard_rc != 0:
         print("Stage 2 specs generation: FAIL (Stage 2+ source-spec independence guard failed)")
         _append_log(repo_root, script_name, f"FAIL stage2_plus_guard_exit={guard_rc}")
         return guard_rc
 
+    try:
+        admitted_tables = synchronize_primary_source_tables(repo_root)
+    except (OSError, ValueError, PermissionError) as exc:
+        print(f"Stage 2 generation: FAIL (primary source-table handoff: {exc})")
+        _append_log(repo_root, script_name, f"FAIL primary_source_table_handoff error={exc}")
+        return 1
+    if admitted_tables:
+        print(f"[INFO] Admitted {admitted_tables} new verified source-table requirements; architecture review remains pending.")
     summary_csv = authoritative_corpus_path(repo_root)
     specs_md = (repo_root / args.specs_md).resolve()
     traceability_csv = (repo_root / args.traceability_csv).resolve()
@@ -1635,6 +1882,12 @@ def main() -> int:
 
     try:
         requirements = _read_requirements(summary_csv)
+        review_text_snapshot_id = str(context.get("architecture_mapping_text_snapshot_id") or "").strip()
+        canonical_text_overrides = (
+            _resolve_canonical_review_text_overrides(repo_root, requirements, review_text_snapshot_id)
+            if review_text_snapshot_id
+            else {}
+        )
         seed_rows = _write_traceability_seed(traceability_csv, requirements, args.seed_limit)
         spec_rows = _write_specs_md(specs_md, requirements, args.spec_limit)
         _write_architecture_profile_draft(
@@ -1646,6 +1899,7 @@ def main() -> int:
             summary_csv,
             profile_path,
             prior_traceability_path,
+            canonical_text_overrides,
         )
         _write_stage2_report(stage2_report, len(requirements), seed_rows, spec_rows)
     except Exception as exc:

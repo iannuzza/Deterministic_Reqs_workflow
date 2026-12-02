@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import re
 from pathlib import Path
 
 from approved_snapshot_resolver import resolve_complete_authoritative_input
@@ -24,7 +25,7 @@ HIERARCHY_REPORTS = {
         "downstream_id": "srs_req_id",
     },
     "drs": {
-        "stage": "4",
+        "stage": "5",
         "upstream_label": "SRS",
         "upstream_path": "artifacts/stage3_srs/srs_traceability_matrix.csv",
         "upstream_id": "srs_req_id",
@@ -33,7 +34,7 @@ HIERARCHY_REPORTS = {
         "downstream_id": "drs_req_id",
     },
     "ars": {
-        "stage": "5",
+        "stage": "4",
         "upstream_label": "SRS",
         "upstream_path": "artifacts/stage3_srs/srs_traceability_matrix.csv",
         "upstream_id": "srs_req_id",
@@ -61,6 +62,66 @@ HIERARCHY_REPORTS = {
     },
 }
 TRACEABILITY_REPORT_DIR = Path("artifacts/traceability_reports")
+
+
+def scoped_hierarchy_reports(completed_stages: tuple[str, ...] | None) -> tuple[str, ...]:
+    if completed_stages is None:
+        return tuple(HIERARCHY_REPORTS)
+    by_path = {spec["downstream_path"]: kind for kind, spec in HIERARCHY_REPORTS.items()}
+    selected = set()
+    for kind, spec in HIERARCHY_REPORTS.items():
+        if spec["stage"] not in completed_stages:
+            continue
+        current = kind
+        while current not in selected:
+            selected.add(current)
+            upstream_path = HIERARCHY_REPORTS[current]["upstream_path"]
+            if upstream_path is None:
+                break
+            current = by_path[upstream_path]
+    return tuple(kind for kind in HIERARCHY_REPORTS if kind in selected)
+
+
+def available_hierarchy_reports(
+    repo_root: Path, snapshot_id: str, *, completed_stages: tuple[str, ...] | None = None,
+    log_deferred: bool = False,
+) -> tuple[str, ...]:
+    empty_matrix_documents = {
+        "srs": "system_requirements_specification.md",
+        "ars": "analog_requirements_specification.md",
+        "drs": "digital_requirements_specification.md",
+    }
+    ready_paths = set()
+    ready = set()
+    for kind in scoped_hierarchy_reports(completed_stages):
+        spec = HIERARCHY_REPORTS[kind]
+        if spec["upstream_path"] is not None and spec["upstream_path"] not in ready_paths:
+            if log_deferred:
+                print(f"[REPORT] {kind} deferred: upstream matrix is not available for {snapshot_id}.")
+            continue
+        path = repo_root / spec["downstream_path"]
+        if not path.is_file():
+            if log_deferred:
+                print(f"[REPORT] {kind} deferred: matrix has not been generated: {path}")
+            continue
+        rows = _read_csv(path, required_fields=("snapshot_id", "source_req_id", spec["downstream_id"]))
+        if rows:
+            bound = {row.get("snapshot_id", "") for row in rows} == {snapshot_id}
+        elif kind in empty_matrix_documents:
+            markdown = path.with_name(empty_matrix_documents[kind])
+            bound = markdown.is_file() and set(re.findall(
+                r"(?m)^Snapshot ID:[ \t]*(\S+)[ \t]*$", markdown.read_text(encoding="utf-8-sig")
+            )) == {snapshot_id}
+        else:
+            bound = False
+        if bound:
+            ready.add(kind)
+            ready_paths.add(spec["downstream_path"])
+        elif log_deferred:
+            print(f"[REPORT] {kind} deferred: matrix cannot be attributed to {snapshot_id}: {path}")
+    return tuple(kind for kind in HIERARCHY_REPORTS if kind in ready)
+
+
 SOURCE_REPORTS = {
     "primary_source": ("Primary Source Requirements", "artifacts/stage1_requirements/requirements_summary.csv", "primary_source_requirements.xlsx"),
     "integrated_sources": ("Source Spec Integrated Requirements", "artifacts/stage1_requirements/integrated_requirements.csv", "source_spec_integrated_reqs.xlsx"),
@@ -84,11 +145,15 @@ def _classify_integrated_source_rows(
     return classified
 
 
-def _read_csv(path: Path) -> list[dict[str, str]]:
+def _read_csv(path: Path, *, required_fields: tuple[str, ...] = ()) -> list[dict[str, str]]:
     if not path.exists():
         raise RuntimeError(f"Required traceability matrix is missing: {path}")
     with path.open("r", encoding="utf-8-sig", newline="") as handle:
-        return [{key: (value or "").strip() for key, value in row.items()} for row in csv.DictReader(handle)]
+        reader = csv.DictReader(handle)
+        missing = set(required_fields) - set(reader.fieldnames or ())
+        if missing:
+            raise RuntimeError(f"Invalid traceability matrix {path}: missing columns {', '.join(sorted(missing))}")
+        return [{key: (value or "").strip() for key, value in row.items()} for row in reader]
 
 
 def _source_rows(rows) -> list[dict[str, str]]:
@@ -535,8 +600,10 @@ def _report_coverage_rows(repo_root: Path, snapshot_id: str, targets: tuple[str,
     return result
 
 
-def _directional_coverage_rows(repo_root: Path, snapshot_id: str, targets: tuple[str, ...] | None = None) -> list[dict[str, object]]:
-    graph = approved_generated_document_dependency_graph(repo_root, snapshot_id, include_empty_edges=True)
+def _directional_coverage_rows(repo_root: Path, snapshot_id: str, targets: tuple[str, ...] | None = None,
+                               *, document_levels: frozenset[str] | None = None) -> list[dict[str, object]]:
+    graph_options = {} if document_levels is None else {"document_levels": document_levels}
+    graph = approved_generated_document_dependency_graph(repo_root, snapshot_id, include_empty_edges=True, **graph_options)
     nodes = {str(node["id"]): node for node in graph.get("nodes", [])}
     contract = resolve_downstream_contract(repo_root, snapshot_id)
     levels = {spec["downstream_label"]: spec for spec in HIERARCHY_REPORTS.values()}
@@ -551,8 +618,15 @@ def _directional_coverage_rows(repo_root: Path, snapshot_id: str, targets: tuple
         node = nodes.get(node_id, {})
         return str(node.get("label") or node_id), "(All blocks)"
 
+    statistics = [
+        edge for edge in graph.get("edge_statistics", [])
+        if targets is None or endpoint(str(edge["derived_node"]))[0] in targets
+    ]
+    upstream_nodes = {str(edge["upstream_node"]) for edge in statistics}
     block_ids = {}
     for level, spec in levels.items():
+        if level not in upstream_nodes:
+            continue
         matrix = _read_csv(repo_root / spec["downstream_path"])
         for row in matrix:
             source_id = row.get("source_req_id", "")
@@ -589,7 +663,7 @@ def _directional_coverage_rows(repo_root: Path, snapshot_id: str, targets: tuple
                        "uncovered_upstream_requirement_ids": ";".join(sorted(missing)), "snapshot_id": snapshot_id,
                        "covering_node_id": derived, "covered_upstream_node_id": upstream})
 
-    for statistic in graph.get("edge_statistics", []):
+    for statistic in statistics:
         upstream, derived = str(statistic["upstream_node"]), str(statistic["derived_node"])
         expected = set(statistic.get("total_unique_upstream_req_ids") or [])
         covered = set(statistic.get("covered_unique_upstream_req_ids") or [])
@@ -625,8 +699,13 @@ def main() -> int:
     selector = parser.add_mutually_exclusive_group(required=True)
     selector.add_argument("--snapshot-id")
     selector.add_argument("--use-latest-approved", action="store_true")
-    parser.add_argument("--report", choices=(*HIERARCHY_REPORTS, *SOURCE_REPORTS, "all"), default="all")
+    parser.add_argument("--report", choices=(*HIERARCHY_REPORTS, *SOURCE_REPORTS, "all", "available"), default="all",
+                        help="'available' refreshes ready hierarchy reports and defers the global report until complete.")
+    parser.add_argument("--completed-stage", action="append", choices=("2b", "3", "4", "5", "6", "7"),
+                        help="Limit automatic refresh to this completed stage and its dependencies; repeat for a range.")
     args = parser.parse_args()
+    if args.completed_stage and args.report != "available":
+        parser.error("--completed-stage requires --report available")
     repo_root = Path(__file__).resolve().parents[1]
     context_path = repo_root / "config" / "project_context.json"
     context = json.loads(context_path.read_text(encoding="utf-8")) if context_path.exists() else {}
@@ -635,8 +714,24 @@ def main() -> int:
         repo_root, "snapshot-reports", project_id=project_id, snapshot_id=args.snapshot_id,
     )
     args.snapshot_id = resolved_snapshot.snapshot_id
-    refresh_ledger(repo_root, snapshot_id=args.snapshot_id)
-    selected = tuple(HIERARCHY_REPORTS) if args.report == "all" else (args.report,)
+    complete = args.report == "all"
+    if args.report == "available":
+        selected = available_hierarchy_reports(
+            repo_root, args.snapshot_id,
+            completed_stages=tuple(args.completed_stage) if args.completed_stage else None,
+            log_deferred=True,
+        )
+        deferred = [kind for kind in HIERARCHY_REPORTS if kind not in selected]
+        complete = not deferred
+        if deferred:
+            print(f"Traceability reports deferred for {args.snapshot_id} (outside run scope or no matching inputs): "
+                  f"{', '.join(deferred)}; global report deferred.")
+    else:
+        selected = tuple(HIERARCHY_REPORTS) if complete else (args.report,)
+    ledger_path = refresh_ledger(repo_root, snapshot_id=args.snapshot_id)
+    if not selected:
+        print(f"Traceability refresh: PASS for {args.snapshot_id} (allocation ledger: {ledger_path}; document reports deferred).")
+        return 0
     report_dir = repo_root / TRACEABILITY_REPORT_DIR
     report_dir.mkdir(parents=True, exist_ok=True)
     if args.report in SOURCE_REPORTS:
@@ -684,6 +779,9 @@ def main() -> int:
             source_rows_for_all = _source_rows(resolved.rows)
         upstream_rows = _source_rows(resolved.rows) if spec["upstream_path"] is None else _read_csv(repo_root / spec["upstream_path"])
         downstream_rows = _read_csv(repo_root / spec["downstream_path"])
+        scope = {"document_levels": frozenset(
+            (spec["upstream_label"], spec["downstream_label"])
+        )} if args.report == "available" else {}
         output = report_dir / f"{kind}_vs_{spec['upstream_label'].lower().replace(' ', '_')}.xlsx"
         generate_snapshot_report(
             repo_root,
@@ -694,12 +792,12 @@ def main() -> int:
             output_path=output,
             rows=_hierarchy_rows(upstream_rows, downstream_rows, spec),
             additional_sheets={
-                "Upstream Coverage": _directional_coverage_rows(repo_root, resolved.snapshot_id, (spec["downstream_label"],)),
+                "Upstream Coverage": _directional_coverage_rows(repo_root, resolved.snapshot_id, (spec["downstream_label"],), **scope),
                 "Requirement Presence": _report_coverage_rows(repo_root, resolved.snapshot_id, (spec["downstream_label"],)),
             },
         )
         print(output)
-    if args.report == "all":
+    if complete:
         if resolved_for_all is None:
             raise RuntimeError("Unable to resolve the approved snapshot for the inclusive hierarchy workbook")
         output = report_dir / "all_requirements_traceability.xlsx"
@@ -717,6 +815,8 @@ def main() -> int:
             },
         )
         print(output)
+    if args.report == "available":
+        print(f"Traceability refresh: PASS for {args.snapshot_id} ({', '.join(selected)}).")
     return 0
 
 

@@ -1,4 +1,5 @@
 import subprocess
+from process_launch import popen_background, run_background
 import sys
 import threading
 import time
@@ -18,13 +19,17 @@ import json
 import shutil
 import ctypes
 import tempfile
+import queue
 from urllib.parse import unquote
 from urllib import request, error
 
 from canonical_store import connect
 from approved_snapshot_resolver import resolve_complete_authoritative_input, resolve_complete_snapshot_id, ApprovedResolverError
 from allocation_ledger import read_csv
-from mapping_review_sync import sync_mapping_workbook_to_csv, reviewed_descriptive_context
+from mapping_review_sync import (
+    architecture_review_profile, mapping_review_pair_is_synced,
+    sync_mapping_workbook_to_csv, reviewed_descriptive_context,
+)
 from validate_stage2_profile import validate_approval_evidence
 from generate_stage2_specs import _write_mapping_workbook
 from ingest_source_spec import _sync_saved_review_workbook
@@ -39,6 +44,7 @@ from validate_downstream_coherence import (
 )
 from workflow_routing import runtime_user_name
 from workflow_cli import STAGE_ORDER
+from window_foreground import foreground_window, tk_window_handle, office_window_handle, pdf_window_handle
 
 from s0_source_bootstrap import BootstrapAssessment, approve_candidate, assess_source, persist_candidate
 
@@ -63,11 +69,13 @@ except ImportError:
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+VALIDATION_MODE_PATH = REPO_ROOT / "config" / "validation_mode.json"
 SCRIPTS_DIR = REPO_ROOT / "scripts"
 PYTHON_EXE = sys.executable
 LOG_DIR = REPO_ROOT / "logs"
 STARTUP_LOG = LOG_DIR / "workflow_gui_startup.log"
 CHAT_LOG = LOG_DIR / "workflow_gui_chat.log"
+EXECUTION_LOG_PATH = LOG_DIR / "workflow_gui_execution.log"
 LOCAL_MODELS_PATH = REPO_ROOT / "config" / "local_models.json"
 PROJECT_CONTEXT_PATH = REPO_ROOT / "config" / "project_context.json"
 GUI_STATE_PATH = REPO_ROOT / "config" / "gui_state.json"
@@ -133,11 +141,11 @@ WORKFLOW_DIAGRAM_NODES = [
     {"id": "s0", "label": "S0 Primary Source\nBootstrap + Approval", "kind": "main", "x": 40, "y": 70},
     {"id": "s1", "label": "S1 OCR / RAG\nIDs + Source Evidence", "kind": "main", "x": 170, "y": 70},
     {"id": "s2", "label": "S2 Specs +\nMapping Preview", "kind": "main", "x": 300, "y": 70},
-    {"id": "s2a", "label": "S2A", "kind": "main", "x": 430, "y": 70},
-    {"id": "s2b", "label": "S2B", "kind": "main", "x": 560, "y": 70},
-    {"id": "s2c", "label": "Mapping Review\nApproval Gate", "kind": "main", "x": 690, "y": 70},
-    {"id": "s2d", "label": "Immutable\nSnapshot", "kind": "main", "x": 820, "y": 70},
-    {"id": "s2e", "label": "Snapshot-bound\nGeneration", "kind": "main", "x": 950, "y": 70},
+    {"id": "s2a", "label": "S2A\nArchitecture Map", "kind": "main", "x": 560, "y": 70},
+    {"id": "s2b", "label": "S2B Freeze\nSOLE AUTHORITY", "kind": "main", "x": 690, "y": 70},
+    {"id": "s2c", "label": "Mapping Review\nApproval Gate", "kind": "main", "x": 430, "y": 70},
+    {"id": "s2d", "label": "S2B Snapshot\nread-only artifact", "kind": "main", "x": 820, "y": 70},
+    {"id": "s2e", "label": "Reuse same S2B\nsnapshot ID", "kind": "main", "x": 950, "y": 70},
     {"id": "stage3", "label": "Stage 3\nSRS", "kind": "main", "x": 1080, "y": 70},
     {"id": "stage4", "label": "Stage 4\nARS", "kind": "main", "x": 1210, "y": 170},
     {"id": "stage5", "label": "Stage 5\nDRS", "kind": "main", "x": 1210, "y": 270},
@@ -154,15 +162,19 @@ WORKFLOW_DIAGRAM_NODES = [
 ]
 
 WORKFLOW_DIAGRAM_EDGES = [
-    ("s0", "s1", "main"), ("s1", "s2", "main"), ("s2", "s2a", "main"),
-    ("s2a", "s2b", "main"), ("s2b", "s2c", "main"), ("s2c", "s2d", "main"),
+    ("s0", "s1", "main"), ("s1", "s2", "main"), ("s2", "s2c", "main"),
+    ("s2c", "s2a", "main"), ("s2a", "s2b", "main"), ("s2b", "s2d", "main"),
     ("s2d", "s2e", "main"), ("s2e", "stage3", "main"),
     ("stage3", "stage4", "main"), ("stage4", "stage5", "main"),
     ("stage5", "stage6", "main"), ("stage6", "stage7", "main"),
     ("stage5", "arch_compare", "main"),
     ("s2e", "reports", "main"),
     ("stage7", "sysml", "main"), ("sysml", "sysml_readiness", "main"),
-    ("s2", "s1", "loopback"), ("s2c", "s2a", "loopback"), ("s2d", "s2c", "loopback"),
+    ("s2b", "stage3", "authority"), ("s2b", "stage4", "authority"),
+    ("s2b", "stage5", "authority"), ("s2b", "stage6", "authority"),
+    ("s2b", "stage7", "authority"), ("s2b", "reports", "authority"),
+    ("s2b", "sysml", "authority"),
+    ("s2", "s1", "loopback"), ("s2a", "s2c", "loopback"), ("s2d", "s2c", "loopback"),
     ("supp_import", "supp_ingest", "supplementary"),
     ("supp_ingest", "supp_review", "supplementary"),
     ("supp_review", "supp_merge", "supplementary"),
@@ -172,16 +184,18 @@ WORKFLOW_DIAGRAM_EDGES = [
 ]
 
 WORKFLOW_DIAGRAM_NOTES = (
+    "S2B is the sole authority: teal arrows bind SRS / ARS / DRS / Digital + Analog IPOS / reports / SysML to the same frozen snapshot.",
+    "Grey arrows show execution/control order only, not document-to-document authority; rework requires a new review/freeze, never editing an old snapshot.",
     "Descriptions: scoped descriptive prose may use Stage 1 source-backed evidence and provenance; it creates no normative Covers links.",
     "Requirements: SRS / ARS / DRS derive in parallel from one approved snapshot; runner order does not confer semantic authority.",
     "IPOS: retain approved Covers hierarchy and direct Stage 1 source origin in traceability. Direct source-to-IPOS requires approved lineage and no meaningful intermediate.",
 )
 
 WORKFLOW_NODE_MEANINGS = {
-    "s2b": "S2B Merge Impact Analysis: evaluate affected requirements, mappings, profiles, snapshots, and regeneration scope before approval.",
+    "s2b": "Click to freeze the approved Stage 2A mapping without opening Architecture Map Review. S2B is the sole authoritative snapshot for downstream documents, reports and SysML.",
     "s2c": "S2C Mapping Review and Approval Gate: resolve candidate ownership and require explicit review decisions before snapshotting.",
-    "s2d": "S2D Immutable Snapshot: freeze the approved canonical revisions, mappings, profiles, and retrieval context for downstream generation.",
-    "s2e": "S2E Downstream Generation: consume the approved immutable snapshot for specifications and derived reports; final SysML follows the completed IPOS scope.",
+    "s2d": "Frozen Snapshot (read-only artifact): the immutable output of S2B, not a second freeze command. S2B requires the mapping approval gate regardless of diagram layout.",
+    "s2e": "Reuse the same S2B snapshot ID in downstream generation. This is a consumption rule, not another approval or source of authority. Final SysML follows the completed applicable IPOS scope.",
     "reports": "Snapshot XLSX Reports: generate derived SRS, ARS, or DRS reports from an approved immutable snapshot.",
     "sysml": "Final SysML Generation: after Stage 6 Digital IPOS and Stage 7 Analog IPOS when applicable (valid-empty otherwise), use Generate SysML + Checklist with one selected approved snapshot. Read existing governed artifacts without rerunning or changing upstream stages; isolated demo exports are excluded. Production coherence gates remain enforced.",
     "sysml_readiness": "Automatic Central Readiness Checklist: assess each official SysML model after the generation attempt, fail closed to NOT READY for unsupported or uncertain implementation semantics, and generate the general summary plus per-model Excel checklists. Open Excel reports using the clickable execution-log paths. If generation is blocked, reports assess available artifacts, not a successful new model set.",
@@ -193,15 +207,24 @@ WORKFLOW_NODE_MEANINGS = {
 
 WORKFLOW_CLI_MENU_KEYS = frozenset(STAGE_ORDER) | {"arch-compare"}
 WORKFLOW_NODE_STAGE_KEYS = {
-    "s0": "0", "s1": "1", "s2": "2", "s2a": "2a",
+    "s0": "0", "s1": "1", "s2": "2", "s2a": "2a", "s2b": "s2b",
     "stage3": "3", "stage4": "4", "stage5": "5",
     "stage6": "6", "stage7": "7", "arch_compare": "arch-compare",
 }
 SELECTABLE_WORKFLOW_NODE_IDS = frozenset(
     node_id for node_id, stage_key in WORKFLOW_NODE_STAGE_KEYS.items()
     if stage_key in WORKFLOW_CLI_MENU_KEYS
-)
+) | {"sysml", "s2b"}
 SELECTABLE_WORKFLOW_NODE_FILL = "#d8dadd"
+
+
+def workflow_authority_points(source, target, *, clearance: float, gap: float) -> tuple:
+    sx1, sy1, sx2, _sy2 = source
+    tx1, ty1, _tx2, ty2 = target
+    lane_y = min(sy1, ty1) - clearance
+    sx = (sx1 + sx2) / 2
+    ty = (ty1 + ty2) / 2
+    return sx, sy1, sx, lane_y, tx1 - gap, lane_y, tx1 - gap, ty, tx1, ty
 
 
 def compact_workflow_scrollregion(bounds, margin: float = 12) -> tuple[float, float, float, float]:
@@ -250,6 +273,7 @@ class WorkflowDiagramRenderer:
 
     COLORS = {
         "main": {"fill": "#eaf0f6", "outline": "#4a6075", "line": "#40566d"},
+        "authority": {"fill": "#e0f2ee", "outline": "#00796b", "line": "#00796b"},
         "supplementary": {"fill": "#fce4d6", "outline": "#b35c21", "line": "#c26b2d"},
         "loopback": {"fill": "#fff3cd", "outline": "#8a5a12", "line": "#8a5a12"},
         "selectable": {"fill": SELECTABLE_WORKFLOW_NODE_FILL, "outline": "#64686c", "line": "#64686c"},
@@ -344,12 +368,21 @@ class WorkflowDiagramRenderer:
             if edge_kind == "loopback":
                 points = self._loopback_points(source, target, loopback_index)
                 loopback_index += 1
+            elif edge_kind == "authority":
+                sw, sh = self._node_size(source)
+                tw, th = self._node_size(target)
+                points = workflow_authority_points(
+                    (source["x"], source["y"], source["x"] + sw, source["y"] + sh),
+                    (target["x"], target["y"], target["x"] + tw, target["y"] + th),
+                    clearance=50, gap=8)
             else:
                 points = (sx, sy, tx, ty)
             color = self.COLORS[edge_kind]["line"]
             line_options = {"fill": color, "width": 2, "arrow": tk.LAST}
             if edge_kind == "loopback":
                 line_options["dash"] = (6, 4)
+            elif edge_kind == "authority":
+                line_options.update(width=3, tags=("workflow-authority", f"authority-{source_id}-{target_id}"))
             self.canvas.create_line(*points, **line_options)
             if edge_kind == "loopback":
                 lane_y = points[3]
@@ -404,7 +437,8 @@ class WorkflowDiagramRenderer:
         ttk.Label(legend, text="Legend:").pack(side=tk.LEFT, padx=(4, 10))
         for label, kind in (
             ("CLI-selectable", "selectable"),
-            ("Automatic flow", "main"),
+            ("Execution order only", "main"),
+            ("S2B snapshot authority", "authority"),
             ("Supplementary flow", "supplementary"),
             ("Loopback / rework", "loopback"),
         ):
@@ -498,10 +532,40 @@ def format_gui_review_context(context: dict[str, str]) -> str:
     )
 
 
+def format_sysml_source_for_display(source: str) -> str:
+    def readable_description(match: re.Match[str]) -> str:
+        indent = match.group("indent")
+        body = match.group("body").strip()
+        body = re.sub(r"\s+(?=#{1,6}\s+\d+(?:\.\d+)*\b)", "\n\n", body)
+        body = re.sub(r"(?<=[.!?])(?<!\d\.)\s+", "\n\n", body)
+        body = re.sub(
+            r"(?<=[:;.!?])\s+(?=(?:\d+[.)]|\([A-Za-z0-9]+\)|[-*+])\s+)",
+            "\n\n", body,
+        )
+        paragraphs = [
+            "\n".join(indent + "    " + line.strip() for line in paragraph.splitlines())
+            for paragraph in re.split(r"\n\s*\n", body)
+            if paragraph.strip()
+        ]
+        return (
+            f"{indent}doc /* {match.group('label')}\n"
+            + "\n\n".join(paragraphs)
+            + f"\n{indent}*/;"
+        )
+
+    return re.sub(
+        r"^(?P<indent>[ \t]*)doc /\* (?P<label>governedOverview:[^|\n]+ \|)(?P<body>.*?)\*/;",
+        readable_description, source, flags=re.MULTILINE | re.DOTALL,
+    )
+
+
 class WorkflowGUI:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
-        self.root.title("Deterministic Requirement Driven workflow")
+        self.root.title(
+            "Deterministic Requirement Driven workflow"
+            + (" [VALIDATION TEST]" if VALIDATION_MODE_PATH.exists() else " [STANDARD]")
+        )
         self.layout_scale = responsive_layout_scale(root.winfo_screenwidth(), root.winfo_screenheight())
         try:
             tk_scaling = float(root.tk.call("tk", "scaling"))
@@ -603,7 +667,10 @@ class WorkflowGUI:
         }
 
         self._build_ui()
+        self._foreground_request_id = 0
+        self._install_window_foreground_controller()
         self.root.after(250, self._restore_gui_layout)
+        self.root.after_idle(self._watch_default_figure_review)
 
     @staticmethod
     def _gui_pane_names() -> tuple[str, ...]:
@@ -888,8 +955,7 @@ class WorkflowGUI:
         """Open the expanded hierarchy view when System Traceability is selected."""
         existing = getattr(self, "traceability_window", None)
         if existing is not None and existing.winfo_exists():
-            existing.lift()
-            existing.focus_set()
+            self._foreground_gui_window(existing)
             self._refresh_traceability_window()
             return
 
@@ -1431,7 +1497,16 @@ class WorkflowGUI:
             heights[node_id] = max(70 * zoom, bounds[3] - bounds[1] + 24 * zoom)
 
         positions: dict[str, tuple[float, float]] = {}
-        column_gap = 90 * zoom
+        label_font = tkfont.Font(family="Segoe UI", size=max(8, int(9 * zoom)), weight="bold")
+        coverage_labels = [
+            self._traceability_percentage(edge.get("coverage") or edge.get("source_coverage") or {})
+            for edge in layout_edges
+        ]
+        label_padding = 5 * zoom
+        column_gap = max(
+            90 * zoom,
+            max((label_font.measure(label) for label in coverage_labels), default=0) + 4 * label_padding,
+        )
         row_gap = 58 * zoom
         column_widths = {
             current_depth: max(
@@ -1461,6 +1536,41 @@ class WorkflowGUI:
             selected = self.traceability_selected_block
             return bool(selected and (source == selected or target == selected))
 
+        pending_labels: list[tuple[str, str, str, str, bool]] = []
+
+        def draw_edge_coverage(source: str, target: str, edge_id: str, label: str, selected: bool) -> None:
+            pending_labels.append((source, target, edge_id, label, selected))
+
+        def render_edge_coverage(source: str, target: str, edge_id: str, label: str, selected: bool) -> None:
+            sx, sy = positions[source]
+            tx, ty = positions[target]
+            x = column_x[depth[target]] - column_gap / 2
+            start_x = sx + widths[source]
+            start_y = sy + heights[source] / 2
+            end_y = ty + heights[target] / 2
+            fraction = (x - start_x) / (tx - start_x) if tx != start_x else 0.5
+            y = start_y + fraction * (end_y - start_y)
+            half_width = label_font.measure(label) / 2 + label_padding
+            half_height = int(label_font.metrics("linespace")) / 2 + label_padding
+            for left, top, right, bottom in sorted(label_bounds, key=lambda bounds: bounds[3]):
+                if x - half_width < right and x + half_width > left and y - half_height < bottom and y + half_height > top:
+                    y = bottom + half_height + label_padding
+            bounds = (x - half_width, y - half_height, x + half_width, y + half_height)
+            label_bounds.append(bounds)
+            tags = ("traceability_edge_label", f"traceability_edge:{edge_id}", f"traceability_target:{target}")
+            canvas.create_rectangle(
+                *bounds, fill="#ffffff", outline="#005fbd" if selected else "#975a16",
+                tags=tags,
+            )
+            canvas.create_text(
+                x, y,
+                text=label,
+                font=label_font,
+                fill="#005fbd" if selected else "#975a16",
+                justify=tk.CENTER,
+                tags=tags,
+            )
+
         for index, edge in enumerate(source_spec_edges):
             source = str(edge.get("source") or "")
             target = str(edge.get("target") or "")
@@ -1471,7 +1581,6 @@ class WorkflowGUI:
             edge_id = f"source-spec:{source}->{target}:{index}"
             selected = edge_is_selected(edge_id, source, target)
             source_coverage = edge.get("source_coverage") or {}
-            target_coverage = edge.get("target_coverage") or {}
             canvas.create_line(
                 sx + widths[source], sy + heights[source] / 2,
                 tx, ty + heights[target] / 2,
@@ -1480,6 +1589,11 @@ class WorkflowGUI:
                 dash=(5, 3),
                 arrow=tk.LAST,
                 tags=("traceability_source_edge", f"traceability_edge:{edge_id}", f"traceability_target:{target}"),
+            )
+            draw_edge_coverage(
+                source, target, edge_id,
+                self._traceability_percentage(source_coverage),
+                selected,
             )
         for index, edge in enumerate(source_spec_relationship_edges):
             source = str(edge.get("source") or "")
@@ -1499,6 +1613,11 @@ class WorkflowGUI:
                 arrow=tk.LAST,
                 tags=("traceability_source_relationship_edge", f"traceability_edge:{edge_id}", f"traceability_target:{target}"),
             )
+            draw_edge_coverage(
+                source, target, edge_id,
+                self._traceability_percentage(edge.get("source_coverage") or {}),
+                selected,
+            )
         for index, edge in enumerate(edge_list):
             source = str(edge["source"])
             target = str(edge["target"])
@@ -1516,6 +1635,11 @@ class WorkflowGUI:
                 arrow=tk.LAST,
                 tags=("traceability_edge", f"traceability_edge:{edge_id}", f"traceability_target:{target}"),
             )
+            draw_edge_coverage(
+                source, target, edge_id,
+                self._traceability_percentage(edge.get("coverage") or {}),
+                selected,
+            )
         for node in node_list:
             node_id = str(node["id"])
             x, y = positions[node_id]
@@ -1529,8 +1653,15 @@ class WorkflowGUI:
                 tags=tags,
             )
             canvas.create_text(x + widths[node_id] / 2, y + heights[node_id] / 2, text=node_text[node_id], font=body_font, fill="#1f2d3d", justify=tk.CENTER, width=widths[node_id] - 16 * zoom, tags=tags)
+        label_bounds: list[tuple[float, float, float, float]] = []
+        for label in pending_labels:
+            render_edge_coverage(*label)
         max_x = max((x + widths[node_id] for node_id, (x, _y) in positions.items()), default=0) + 50 * zoom
-        max_y = max((y + heights[node_id] for node_id, (_x, y) in positions.items()), default=0) + 50 * zoom
+        max_y = max(
+            [y + heights[node_id] for node_id, (_x, y) in positions.items()]
+            + [bounds[3] for bounds in label_bounds],
+            default=0,
+        ) + 50 * zoom
         canvas.configure(scrollregion=(0, 0, max_x, max_y))
 
     @staticmethod
@@ -1972,6 +2103,112 @@ class WorkflowGUI:
         self.root.bind_all("<ButtonPress>", self._close_hover_popup_on_button, add="+")
         self.root.bind("<FocusOut>", self._close_hover_popup_on_focus, add="+")
 
+    def _next_foreground_request(self) -> int:
+        self._foreground_request_id = getattr(self, "_foreground_request_id", 0) + 1
+        return self._foreground_request_id
+
+    def _install_window_foreground_controller(self) -> None:
+        self.root.bind_all("<Map>", self._on_window_mapped, add="+")
+        self.root.bind_all("<ButtonPress>", self._on_window_selected, add="+")
+        self.root.bind_all("<FocusIn>", self._on_window_focused, add="+")
+
+    def _on_window_mapped(self, event) -> None:
+        if isinstance(event.widget, (tk.Tk, tk.Toplevel)) and not event.widget.overrideredirect():
+            request_id = self._next_foreground_request()
+
+            def activate() -> None:
+                if request_id == self._foreground_request_id and event.widget.winfo_exists():
+                    self._foreground_gui_window(event.widget, focus=False)
+
+            self.root.after_idle(activate)
+
+    def _on_window_selected(self, event) -> None:
+        # Tcl-owned popups can report a path string without a Python widget wrapper.
+        if not isinstance(event.widget, tk.Misc) or isinstance(event.widget, tk.Menu) or not event.widget.winfo_exists():
+            return
+        window = event.widget.winfo_toplevel()
+        if not window.overrideredirect():
+            self._foreground_gui_window(window, focus=False)
+
+    def _on_window_focused(self, event) -> None:
+        # Keyboard/taskbar selection cancels older external launches without focus ping-pong.
+        if isinstance(event.widget, (tk.Tk, tk.Toplevel)) and not event.widget.overrideredirect():
+            self._next_foreground_request()
+
+    def _foreground_gui_window(self, window, *, focus: bool = True) -> None:
+        self._next_foreground_request()
+        grab = self.root.grab_current()
+        if grab is not None:
+            modal = grab.winfo_toplevel()
+            owner = window
+            while owner is not None and owner is not modal:
+                owner = owner.master
+            if owner is None:
+                window = modal
+        else:
+            # Owned modeless windows otherwise stay above their selected owner on Windows.
+            for name in self.root.tk.splitlist(self.root.tk.call("wm", "stackorder", self.root)):
+                child = self.root.nametowidget(str(name))
+                if child is not window and str(child.transient()) == str(window) and not child.overrideredirect():
+                    child.transient("")
+        if window.overrideredirect():
+            return
+        if window.state() in {"iconic", "withdrawn"}:
+            window.deiconify()
+        window.lift()
+        if focus:
+            focused = window.focus_lastfor()
+            target = focused if focused is not None and focused.winfo_toplevel() is window else window
+            target.focus_set()
+        if os.name == "nt":
+            try:
+                activated = foreground_window(tk_window_handle(window.winfo_id()))
+            except OSError as exc:
+                self.append_log(f"[WARN][FOREGROUND] {exc}")
+            else:
+                if not activated:
+                    self.append_log("[WARN][FOREGROUND] Windows denied activation; select the flashing window in the taskbar.")
+
+    def _request_external_foreground(self, path: Path, kind: str, *, process_id: int = 0) -> None:
+        if kind not in {"word", "excel", "pdf"} or (kind == "pdf" and process_id <= 0):
+            raise ValueError(f"Invalid foreground request: {kind}, process {process_id}")
+        request_id = self._next_foreground_request()
+        results = queue.SimpleQueue()
+        if kind != "pdf":
+            def resolve() -> None:
+                try:
+                    results.put((office_window_handle(path, kind), None))
+                except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+                    results.put((None, str(exc)))
+
+            threading.Thread(target=resolve, daemon=True).start()
+        deadline = time.monotonic() + 20
+
+        def activate() -> None:
+            if request_id != self._foreground_request_id:
+                return
+            try:
+                if kind == "pdf":
+                    hwnd, failure = pdf_window_handle(process_id), None
+                else:
+                    try:
+                        hwnd, failure = results.get_nowait()
+                    except queue.Empty:
+                        hwnd, failure = None, None
+                if failure:
+                    raise OSError(failure)
+                if hwnd is None:
+                    if time.monotonic() >= deadline:
+                        raise OSError("The selected document window could not be confirmed")
+                    self.root.after(100, activate)
+                    return
+                if not foreground_window(hwnd):
+                    raise OSError("Windows denied foreground permission")
+            except OSError as exc:
+                self.append_log(f"[WARN][FOREGROUND] {path.name}: {exc}. Select the document from the taskbar.")
+
+        self.root.after(100, activate)
+
     def _clear_popup_if_current(self, popup) -> None:
         if popup is not self._active_popup:
             return
@@ -2153,6 +2390,10 @@ class WorkflowGUI:
                 _fields_ = [("cbSize", ctypes.c_uint), ("rcMonitor", Rect), ("rcWork", Rect), ("dwFlags", ctypes.c_uint)]
 
             point = Point(int(x), int(y))
+            user32.MonitorFromPoint.argtypes = [Point, ctypes.c_uint]
+            user32.MonitorFromPoint.restype = ctypes.c_void_p
+            user32.GetMonitorInfoW.argtypes = [ctypes.c_void_p, ctypes.POINTER(MonitorInfo)]
+            user32.GetMonitorInfoW.restype = ctypes.c_int
             monitor = user32.MonitorFromPoint(point, 2)
             if monitor:
                 info = MonitorInfo()
@@ -2181,13 +2422,18 @@ class WorkflowGUI:
         min_width: Optional[int] = None,
         min_height: Optional[int] = None,
     ) -> None:
-        """Apply screen-scaled, screen-bounded geometry to a secondary window."""
+        """Size and center a secondary window within its owner's monitor work area."""
         scale = getattr(self, "layout_scale", 1.0)
-        screen_width = window.winfo_screenwidth()
-        screen_height = window.winfo_screenheight()
-        target_width = min(round(width * scale), max(320, round(screen_width * 0.94)))
-        target_height = min(round(height * scale), max(240, round(screen_height * 0.90)))
-        window.geometry(f"{target_width}x{target_height}")
+        owner = window.master.winfo_toplevel()
+        owner.update_idletasks()
+        center_x = owner.winfo_rootx() + owner.winfo_width() // 2
+        center_y = owner.winfo_rooty() + owner.winfo_height() // 2
+        left, top, right, bottom = self._monitor_work_area(center_x, center_y)
+        target_width = min(round(width * scale), max(1, round((right - left) * 0.94)))
+        target_height = min(round(height * scale), max(1, round((bottom - top) * 0.90)))
+        x = min(max(center_x - target_width // 2, left), right - target_width)
+        y = min(max(center_y - target_height // 2, top), bottom - target_height)
+        window.geometry(f"{target_width}x{target_height}+{x}+{y}")
         if min_width is not None or min_height is not None:
             window.minsize(
                 min(round((min_width if min_width is not None else width) * scale), target_width),
@@ -2379,6 +2625,36 @@ class WorkflowGUI:
 
         cli_secondary_actions = ttk.Frame(cli_content)
         cli_secondary_actions.pack(fill=tk.X, pady=(5, 0))
+        ttk.Label(
+            cli_secondary_actions,
+            text=("VALIDATION TEST — " if VALIDATION_MODE_PATH.exists() else "STANDARD — ") + str(REPO_ROOT),
+            wraplength=800,
+        ).pack(anchor=tk.W)
+        validation_actions = ttk.Frame(cli_secondary_actions)
+        validation_actions.pack(fill=tk.X, pady=(2, 5))
+        validation_button = ttk.Button(
+            validation_actions,
+            text="Return to Standard Mode" if VALIDATION_MODE_PATH.exists() else "Test/validation mode",
+            command=self._switch_validation_mode,
+            width=28,
+        )
+        validation_button.pack(side=tk.LEFT)
+        self._bind_button_help(
+            validation_button,
+            "Open the prepared isolated workflow without changing official data. "
+            "If no trial exists, prepare one from the selected pilot workbook.",
+        )
+        protocol_button = ttk.Button(
+            validation_actions,
+            text="Import Protocol Specifications...",
+            command=self._show_protocol_specifications_dialog,
+        )
+        protocol_button.pack(side=tk.LEFT, padx=(8, 0))
+        self._bind_button_help(
+            protocol_button,
+            "Import AHB, I2C, SPI or other protocol reference PDFs into the separate shared protocol RAG. "
+            "Browse or paste a local path; no project requirements or approvals are changed.",
+        )
 
         cli_secondary_row1 = ttk.Frame(cli_secondary_actions)
         cli_secondary_row1.pack(fill=tk.X)
@@ -2879,13 +3155,31 @@ class WorkflowGUI:
             width=12,
         )
         stop_btn.pack(side=tk.RIGHT)
-        self._bind_button_help(stop_btn, "Terminate the currently running subprocess.")
+        self._bind_button_help(stop_btn, "Stop the current subprocess and its child processes.")
+        recover_btn = ttk.Button(
+            controls, text="Recover Workflow", command=self.recover_workflow, width=17,
+        )
+        recover_btn.pack(side=tk.RIGHT, padx=(8, 8))
+        self._bind_button_help(
+            recover_btn, "Recover a stale workflow lock or explicitly stop its verified owner. Preserve all data/history.",
+        )
 
         execution_content = ttk.Frame(execution_panel)
         execution_content.pack(fill=tk.BOTH, expand=True)
 
-        log_frame = ttk.LabelFrame(execution_content, text="Execution Log", padding=8)
+        log_frame = ttk.LabelFrame(execution_content, text="Execution Log (current session)", padding=8)
         log_frame.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+
+        activity_frame = ttk.Frame(log_frame)
+        activity_frame.pack(fill=tk.X, pady=(0, 6))
+        self.process_activity_canvas = tk.Canvas(
+            activity_frame, width=20, height=20, highlightthickness=0,
+        )
+        self.process_activity_canvas.pack(side=tk.LEFT)
+        self.process_activity_var = tk.StringVar(value="Idle")
+        ttk.Label(activity_frame, textvariable=self.process_activity_var, anchor="w").pack(
+            side=tk.LEFT, fill=tk.X, expand=True,
+        )
 
         usage_panel = ttk.LabelFrame(execution_content, text="AI Usage", padding=(8, 4), width=240)
         usage_panel.pack(side=tk.RIGHT, fill=tk.Y, padx=(8, 0))
@@ -2898,6 +3192,28 @@ class WorkflowGUI:
             wraplength=214,
         ).pack(fill=tk.BOTH, expand=True)
 
+        log_find_frame = ttk.Frame(log_frame)
+        log_find_frame.pack(side=tk.TOP, fill=tk.X, pady=(0, 6))
+        ttk.Label(log_find_frame, text="Find:").pack(side=tk.LEFT)
+        self.log_find_var = tk.StringVar()
+        self.log_find_entry = ttk.Entry(log_find_frame, textvariable=self.log_find_var, width=28)
+        self.log_find_entry.pack(side=tk.LEFT, padx=(6, 4))
+        self.log_find_entry.bind("<Return>", lambda _event: self._find_execution_log())
+        self.log_find_entry.bind("<KeyRelease>", self._clear_execution_log_find, add="+")
+        ttk.Button(
+            log_find_frame, text="Previous",
+            command=lambda: self._find_execution_log(backwards=True),
+        ).pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Button(
+            log_find_frame, text="Next",
+            command=self._find_execution_log,
+        ).pack(side=tk.LEFT)
+        self.log_find_status_var = tk.StringVar()
+        ttk.Label(log_find_frame, textvariable=self.log_find_status_var).pack(side=tk.LEFT, padx=(8, 0))
+        ttk.Label(
+            log_find_frame, text=f"Saved log: {EXECUTION_LOG_PATH.name}",
+        ).pack(side=tk.RIGHT, padx=(6, 0))
+
         log_x_scroll = ttk.Scrollbar(log_frame, orient=tk.HORIZONTAL, command=lambda *args: self.log.xview(*args))
         log_x_scroll.pack(side=tk.BOTTOM, fill=tk.X, pady=(4, 0))
         self.log_x_scroll = log_x_scroll
@@ -2909,6 +3225,7 @@ class WorkflowGUI:
         self.log = tk.Text(log_text_frame, wrap=tk.NONE, font=self.log_font)
         self.log.tag_configure("ipos_activity", background="#e8f5e9", foreground="#1b5e20")
         self.log.tag_configure("ipos_run_boundary", background="#c8e6c9", foreground="#14532d")
+        self.log.tag_configure("log_find", background="#fff2a8", foreground="#111111")
         log_y_scroll = ttk.Scrollbar(log_text_frame, orient=tk.VERTICAL, command=self.log.yview)
         log_y_scroll.pack(side=tk.RIGHT, fill=tk.Y)
         self.log.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
@@ -2956,6 +3273,12 @@ class WorkflowGUI:
         if node_id == "supp_import":
             self._show_source_spec_dialog()
             return
+        if node_id == "sysml":
+            self.regenerate_sysml()
+            return
+        if node_id == "s2b":
+            self._freeze_stage2b_from_gui()
+            return
         stage = WORKFLOW_NODE_STAGE_KEYS.get(node_id)
         if stage:
             self.run_stage_cli(stage)
@@ -2988,10 +3311,7 @@ class WorkflowGUI:
         self.root.state("normal")
         self.root.deiconify()
         self._gui_layout_ready = True
-        self.root.lift()
-        self.root.attributes("-topmost", True)
-        self.root.after(350, lambda: self.root.attributes("-topmost", False))
-        self.root.focus_force()
+        self._foreground_gui_window(self.root)
         self.root.bind("<Configure>", self._on_layout_window_resize, add="+")
 
     def append_log(self, text: str) -> None:
@@ -3012,12 +3332,25 @@ class WorkflowGUI:
         self.root.after(0, self._append_log_ui, f"[TRACE] Verbose GUI trace {state}.")
 
     def _append_log_ui(self, text: str) -> None:
+        persistence_error = None
+        try:
+            EXECUTION_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+            with EXECUTION_LOG_PATH.open("a", encoding="utf-8") as execution_log:
+                execution_log.write(text + "\n")
+        except OSError as exc:
+            persistence_error = exc
         visible_text = text.lstrip()
         artifact_prefix = "[REPORT] Open IPOS blocker report: "
         excel_prefix = "[REPORT] Open SysML readiness Excel: "
-        if visible_text.startswith((artifact_prefix, excel_prefix)):
-            is_excel = visible_text.startswith(excel_prefix)
-            path = Path(visible_text[len(excel_prefix if is_excel else artifact_prefix):])
+        audit_prefix = "[REPORT] Open Review Audit Report: "
+        matching_prefix = next(
+            (prefix for prefix in (artifact_prefix, excel_prefix, audit_prefix)
+             if visible_text.startswith(prefix)),
+            None,
+        )
+        if matching_prefix is not None:
+            is_excel = matching_prefix != artifact_prefix
+            path = Path(visible_text[len(matching_prefix):])
             tag = "run_artifact_" + self.log.index("end-1c").replace(".", "_")
             self.log.tag_configure(tag, foreground="#005ea8", underline=True)
             opener = self._open_xlsx_in_excel if is_excel else self._open_run_artifact
@@ -3026,6 +3359,8 @@ class WorkflowGUI:
             self.log.tag_bind(tag, "<Leave>", lambda _event: self.log.configure(cursor=""))
             self.log.insert(tk.END, text + "\n", (tag,))
             self.log.see(tk.END)
+            if persistence_error is not None:
+                self.log.insert(tk.END, f"[WARN] Could not write execution log file: {persistence_error}\n")
             return
         if visible_text.startswith("[IPOS_ACTIVITY]"):
             tags = ("ipos_activity",)
@@ -3035,6 +3370,38 @@ class WorkflowGUI:
             tags = ()
         self.log.insert(tk.END, text + "\n", tags)
         self.log.see(tk.END)
+        if persistence_error is not None:
+            self.log.insert(tk.END, f"[WARN] Could not write execution log file: {persistence_error}\n")
+
+    def _clear_execution_log_find(self, _event=None) -> None:
+        self.log.tag_remove("log_find", "1.0", tk.END)
+        self.log_find_status_var.set("")
+
+    def _find_execution_log(self, *, backwards: bool = False) -> None:
+        query = self.log_find_var.get()
+        if not query:
+            self._clear_execution_log_find()
+            return
+
+        matches = self.log.tag_ranges("log_find")
+        start = (matches[0] if backwards else matches[-1]) if matches else self.log.index(tk.INSERT)
+        stop = "1.0" if backwards else tk.END
+        found = self.log.search(query, start, stopindex=stop, backwards=backwards, nocase=True)
+        if not found:
+            wrap_start = "end-1c" if backwards else "1.0"
+            found = self.log.search(
+                query, wrap_start, stopindex=start, backwards=backwards, nocase=True,
+            )
+        self.log.tag_remove("log_find", "1.0", tk.END)
+        if not found:
+            self.log_find_status_var.set("No match")
+            return
+
+        end = self.log.index(f"{found}+{len(query)}c")
+        self.log.tag_add("log_find", found, end)
+        self.log.mark_set(tk.INSERT, end)
+        self.log.see(found)
+        self.log_find_status_var.set("Match found")
 
     def _open_run_artifact(self, path: Path) -> None:
         self.refresh_work_area()
@@ -3082,7 +3449,7 @@ class WorkflowGUI:
         previous = dialogs.get(block)
         if previous is not None and previous.winfo_exists():
             if getattr(previous, "_ipos_review_snapshot_id", None) == snapshot_id:
-                previous.lift()
+                self._foreground_gui_window(previous)
                 return
             previous.destroy()
         dialog = tk.Toplevel(self.root)
@@ -3139,6 +3506,81 @@ class WorkflowGUI:
 
     def _set_status(self, text: str) -> None:
         self.root.after(0, lambda: self.status_var.set(text))
+
+    def _start_process_activity(self, label: str) -> None:
+        self._process_activity_label = label
+        self._process_activity_started = time.monotonic()
+        self._process_activity_angle = 0
+        self._process_activity_stopped = False
+        self._process_activity_running = True
+        self._tick_process_activity()
+
+    def _process_activity_text(self, status: str) -> str:
+        elapsed = max(0, int(time.monotonic() - self._process_activity_started))
+        minutes, seconds = divmod(elapsed, 60)
+        return f"{status}: {self._process_activity_label} | {minutes:02d}:{seconds:02d}"
+
+    def _paint_process_activity(self, running: bool) -> None:
+        angle = self._process_activity_angle
+        canvases = []
+        header = getattr(self, "process_activity_canvas", None)
+        if header is not None:
+            canvases.append((header, (4, 4, 16, 16)))
+        compact = getattr(self, "diagram_canvas", None)
+        if compact is not None:
+            compact.delete("process-activity")
+            rectangle = getattr(self, "stage_rects", {}).get(getattr(self, "active_stage", None))
+            if rectangle is not None:
+                bounds = compact.coords(rectangle)
+                if len(bounds) == 4:
+                    canvases.append((compact, (bounds[2] - 16, bounds[1] + 3, bounds[2] - 4, bounds[1] + 15)))
+        renderer = getattr(self, "workflow_diagram_renderer", None)
+        if renderer is not None:
+            renderer.canvas.delete("process-activity")
+            for node_id, (rectangle, _label) in renderer.node_items.items():
+                if self.active_stage is not None and WORKFLOW_NODE_STAGE_KEYS.get(node_id) == self.active_stage:
+                    bounds = renderer.canvas.coords(rectangle)
+                    if len(bounds) == 4:
+                        canvases.append((renderer.canvas, (bounds[2] - 16, bounds[1] + 3, bounds[2] - 4, bounds[1] + 15)))
+        for canvas, bounds in canvases:
+            canvas.delete("process-activity")
+            if running:
+                canvas.create_arc(
+                    *bounds, start=angle, extent=270, style=tk.ARC,
+                    outline="#267044", width=2, tags="process-activity",
+                )
+
+    def _tick_process_activity(self) -> None:
+        self._process_activity_after_id = None
+        if not self._process_activity_running or not hasattr(self, "process_activity_canvas"):
+            return
+        # Tk's positive arc angles rotate counter-clockwise.
+        self._process_activity_angle = (self._process_activity_angle - 30) % 360
+        variable = getattr(self, "process_activity_var", None)
+        if variable is not None:
+            variable.set(self._process_activity_text("Running"))
+        self._paint_process_activity(True)
+        self._process_activity_after_id = self.root.after(100, self._tick_process_activity)
+
+    def _finish_process_activity(self, code: int | None) -> None:
+        self._process_activity_running = False
+        callback = getattr(self, "_process_activity_after_id", None)
+        if callback is not None:
+            self.root.after_cancel(callback)
+        self._process_activity_after_id = None
+        self._paint_process_activity(False)
+        variable = getattr(self, "process_activity_var", None)
+        if variable is not None:
+            status = "Stopped" if self._process_activity_stopped else "Completed" if code == 0 else "Failed"
+            variable.set(self._process_activity_text(status))
+            canvas = self.process_activity_canvas
+            if status == "Completed":
+                canvas.create_line(4, 10, 8, 14, 16, 5, fill="#267044", width=2, tags="process-activity")
+            elif status == "Stopped":
+                canvas.create_rectangle(5, 5, 15, 15, fill="#64686c", outline="#64686c", tags="process-activity")
+            else:
+                canvas.create_line(5, 5, 15, 15, fill="#b3261e", width=2, tags="process-activity")
+                canvas.create_line(15, 5, 5, 15, fill="#b3261e", width=2, tags="process-activity")
 
     def _refresh_review_context(self) -> None:
         text = format_gui_review_context(build_gui_review_context(REPO_ROOT, getattr(self, "workflow_snapshot_id", None)))
@@ -3544,7 +3986,7 @@ class WorkflowGUI:
         zoom = self.compact_workflow_zoom
         node_positions = {}
         stage_by_node = {
-            "s0": "0", "s1": "1", "s2": "2", "s2a": "2a",
+            "s0": "0", "s1": "1", "s2": "2", "s2a": "2a", "s2b": "s2b",
             "stage3": "3", "stage4": "4", "stage5": "5",
             "stage6": "6", "stage7": "7",
             "sysml": "sysml", "sysml_readiness": "sysml_readiness",
@@ -3559,7 +4001,7 @@ class WorkflowGUI:
         for source_id, target_id, edge_kind in WORKFLOW_DIAGRAM_EDGES:
             sx1, sy1, sx2, sy2 = node_positions[source_id]
             tx1, ty1, tx2, ty2 = node_positions[target_id]
-            color = {"main": "#40566d", "supplementary": "#c26b2d", "loopback": "#8a5a12"}[edge_kind]
+            color = WorkflowDiagramRenderer.COLORS[edge_kind]["line"]
             if edge_kind == "loopback":
                 lane_y = min(sy1, ty1) - (12 + (loopback_index * 10)) * zoom
                 points = (
@@ -3569,11 +4011,16 @@ class WorkflowGUI:
                     (tx1 + tx2) / 2, ty1,
                 )
                 loopback_index += 1
+            elif edge_kind == "authority":
+                points = workflow_authority_points(
+                    (sx1, sy1, sx2, sy2), (tx1, ty1, tx2, ty2), clearance=30 * zoom, gap=8 * zoom)
             else:
                 points = ((sx1 + sx2) / 2, (sy1 + sy2) / 2, (tx1 + tx2) / 2, (ty1 + ty2) / 2)
             line_options = {"fill": color, "width": 2, "arrow": tk.LAST}
             if edge_kind == "loopback":
                 line_options["dash"] = (5, 3)
+            elif edge_kind == "authority":
+                line_options.update(width=3, tags=("workflow-authority", f"authority-{source_id}-{target_id}"))
             c.create_line(*points, **line_options)
             if edge_kind == "loopback":
                 c.create_text(
@@ -3607,7 +4054,9 @@ class WorkflowGUI:
             if stage:
                 self.stage_rects[stage] = rect
                 self.stage_labels[stage] = label
-                if stage in {"sysml", "sysml_readiness"}:
+                if stage in {"s2b", "sysml", "sysml_readiness"}:
+                    if stage in {"s2b", "sysml"}:
+                        c.tag_bind(tag, "<Button-1>", lambda _event, node_id=stage: self._on_full_workflow_node_click(node_id))
                     c.tag_bind(tag, "<Enter>", lambda event, node_id=stage: self._on_workflow_node_hover(event, node_id))
                     c.tag_bind(tag, "<Leave>", lambda event, node_id=stage: self._on_workflow_node_leave(event, node_id))
                 else:
@@ -3731,7 +4180,7 @@ class WorkflowGUI:
                 failed_style = WorkflowDiagramRenderer.COLORS["failed"]
                 self.diagram_canvas.itemconfig(rect, fill=failed_style["fill"], outline=failed_style["outline"], width=3)
                 self.diagram_canvas.itemconfig(self.stage_labels[key], fill="#7f1510")
-            elif status_key == self.active_stage or (status_key == "sysml" and getattr(self, "sysml_generation_succeeded", False)):
+            elif status_key == self.active_stage:
                 active_style = WorkflowDiagramRenderer.COLORS["active"]
                 self.diagram_canvas.itemconfig(rect, fill=active_style["fill"], outline=active_style["outline"], width=3)
                 self.diagram_canvas.itemconfig(self.stage_labels[key], fill="#1f2d3d")
@@ -3746,7 +4195,7 @@ class WorkflowGUI:
                         (node_id for node_id, stage_key in WORKFLOW_NODE_STAGE_KEYS.items() if stage_key == key),
                         None,
                     )
-                    style_key = "selectable" if node_id in SELECTABLE_WORKFLOW_NODE_IDS else "main"
+                    style_key = "selectable" if node_id in SELECTABLE_WORKFLOW_NODE_IDS or key in SELECTABLE_WORKFLOW_NODE_IDS else "main"
                     style = WorkflowDiagramRenderer.COLORS[style_key]
                 self.diagram_canvas.itemconfig(rect, fill=style["fill"], outline=style["outline"], width=2)
                 self.diagram_canvas.itemconfig(self.stage_labels[key], fill="#1f2d3d")
@@ -3857,7 +4306,7 @@ class WorkflowGUI:
             try:
                 report_text = report_path.read_text(encoding="utf-8")
             except OSError as exc:
-                messagebox.showerror("Open validation report", str(exc), parent=dialog)
+                self._show_error("Open validation report", str(exc), parent=dialog)
                 return
 
             report_dialog = tk.Toplevel(dialog)
@@ -3883,7 +4332,7 @@ class WorkflowGUI:
             def close_report() -> None:
                 report_dialog.destroy()
                 dialog.grab_set()
-                dialog.lift()
+                self._foreground_gui_window(dialog)
 
             ttk.Button(frame, text="Close", command=close_report).grid(row=3, column=0, columnspan=2, sticky="e", pady=(10, 0))
             report_dialog.protocol("WM_DELETE_WINDOW", close_report)
@@ -3965,7 +4414,7 @@ class WorkflowGUI:
 
         def open_excel() -> None:
             if current_summary() is None:
-                messagebox.showerror("Open SysML readiness Excel", "This report is missing, changed, or not bound to the selected run. Do not use an older summary.", parent=dialog)
+                self._show_error("Open SysML readiness Excel", "This report is missing, changed, or not bound to the selected run. Do not use an older summary.", parent=dialog)
                 return
             self._open_xlsx_in_excel(report_path)
 
@@ -4087,6 +4536,12 @@ class WorkflowGUI:
 
     def clear_log(self) -> None:
         self.log.delete("1.0", tk.END)
+        self._clear_execution_log_find()
+        try:
+            EXECUTION_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+            EXECUTION_LOG_PATH.write_text("", encoding="utf-8")
+        except OSError as exc:
+            self.log.insert(tk.END, f"[WARN] Could not clear execution log file: {exc}\n")
 
     def _zoom_execution_log(self, factor: float) -> str:
         if not hasattr(self, "log_font"):
@@ -4108,14 +4563,66 @@ class WorkflowGUI:
         return "break"
 
     def stop_current(self) -> None:
-        if self.current_process is None:
+        process = self.current_process
+        if process is None or process.poll() is not None:
             messagebox.showinfo("Info", "No process is currently running.")
             return
         try:
-            self.current_process.terminate()
-            self.append_log("[INFO] Sent terminate signal to current process.")
+            from workflow_cli import terminate_workflow_process_tree
+
+            terminate_workflow_process_tree(process.pid)
+            self._process_activity_stopped = True
+            self.append_log("[INFO] Stopped current process tree. Use Recover Workflow if a run lock remains.")
         except Exception as exc:
             self.append_log(f"[ERROR] Failed to terminate process: {exc}")
+
+    def recover_workflow(self) -> None:
+        from workflow_cli import read_workflow_lock, recover_workflow_lock
+
+        try:
+            lock = read_workflow_lock(REPO_ROOT)
+        except (RuntimeError, OSError) as exc:
+            self._show_error("Recover Workflow", str(exc))
+            return
+        if not lock["locked"]:
+            messagebox.showinfo("Recover Workflow", "No workflow run lock exists. Nothing was cleared.")
+            return
+        if not messagebox.askyesno(
+            "Recover Workflow",
+            f"Recover the workflow locked by PID {lock['pid']}?\n\n"
+            "If its verified workflow owner is still running, stop that process tree.\n"
+            "Then clear only its stale lock. Keep workbook choices, generated files, databases and history.\n\n"
+            "Recovery does not undo partial output; review it before restarting.",
+        ):
+            return
+        was_running = self.is_running
+        self.is_running = True
+
+        def finished(error=None):
+            if not was_running:
+                self.is_running = False
+                self._set_status("Idle")
+            if error:
+                self.append_log("[ERROR] Workflow recovery: " + error)
+                self._show_error("Recover Workflow", error)
+            else:
+                self.append_log("[INFO] Workflow recovered; all data/history preserved. You may retry the stage.")
+                messagebox.showinfo("Recover Workflow", "Run lock recovered. Data/history preserved. Retry the stage.")
+
+        def worker():
+            try:
+                recover_workflow_lock(REPO_ROOT, stop_owner=True, expected_pid=lock["pid"])
+            except (RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
+                self.root.after(0, finished, str(exc))
+            else:
+                self.root.after(0, finished)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    @staticmethod
+    def _manual_table_review_reported(output_lines) -> bool:
+        return any(line.strip() == "Stage1 generation: STOP (manual table-row review required)"
+                   for line in output_lines)
 
     def _run_command_async(
         self,
@@ -4129,6 +4636,7 @@ class WorkflowGUI:
             messagebox.showwarning("Busy", "Another command is already running.")
             return
         self.is_running = True
+        self._start_process_activity(label)
 
         def worker():
             self._set_status(f"Running: {label}")
@@ -4142,12 +4650,31 @@ class WorkflowGUI:
             self.append_chat(f"GUI: Running {label}")
             output_lines = []
             last_stage = stage
-            reached_ipos_stages = [stage] if stage in {"6", "7"} else []
+            reached_document_stages = []
+            reached_ipos_stages = []
             success_callback = None
             code = None
 
             try:
-                self.current_process = subprocess.Popen(
+                command_text = " ".join(str(item) for item in cmd)
+                if "workflow_cli.py" not in command_text:
+                    script = next(
+                        (str(item) for item in cmd if Path(str(item)).name.endswith(".py")),
+                        "",
+                    )
+                    if script:
+                        mapping_csv = REPO_ROOT / "artifacts/stage1_specs/architecture_mapping_preview.csv"
+                        mapping_workbook = mapping_csv.with_suffix(".xlsx")
+                        if mapping_csv.exists() or mapping_workbook.exists():
+                            if mapping_csv.exists() != mapping_workbook.exists():
+                                if Path(script).name != "run_stage1_specs_gate2.py":
+                                    raise ValueError(
+                                        "Architecture Map review files are incomplete; both "
+                                        f"{mapping_workbook.name} and {mapping_csv.name} must exist."
+                                    )
+                            else:
+                                self._sync_mapping_workbook_to_csv(mapping_workbook, mapping_csv)
+                self.current_process = popen_background(
                     cmd,
                     cwd=str(REPO_ROOT),
                     stdout=subprocess.PIPE,
@@ -4156,6 +4683,8 @@ class WorkflowGUI:
                     bufsize=1,
                     env={**os.environ, "PYTHONUNBUFFERED": "1"},
                 )
+                if stage in {"6", "7"} and "workflow_cli.py" not in " ".join(str(item) for item in cmd):
+                    reached_ipos_stages.append(stage)
 
                 for line in self.current_process.stdout:
                     output_lines.append(line)
@@ -4166,6 +4695,8 @@ class WorkflowGUI:
                     ) if "workflow_cli.py" in " ".join(str(item) for item in cmd) else None
                     if stage_match:
                         last_stage = stage_match.group(1).lower()
+                        if last_stage in {"3", "4", "5", "6", "7"}:
+                            reached_document_stages.append(last_stage)
                         if last_stage in {"6", "7"} and last_stage not in reached_ipos_stages:
                             reached_ipos_stages.append(last_stage)
                         self.clear_stage_failure(last_stage)
@@ -4195,10 +4726,15 @@ class WorkflowGUI:
                     self.root.after(0, self._show_architecture_profile_approval_dialog)
                 if code == 0 and on_success is not None:
                     success_callback = on_success
-                if code == 0 and stage in {"3", "4", "5", "6", "7"}:
+                if "workflow_cli.py" not in command_text and stage in {"3", "4", "5", "6", "7"}:
+                    reached_document_stages.append(stage)
+                if code == 0 and reached_document_stages and "--dry-run" not in cmd:
                     prior_callback = success_callback
                     bound_snapshot = str(cmd[cmd.index("--snapshot-id") + 1]) if "--snapshot-id" in cmd else None
-                    success_callback = lambda prior_callback=prior_callback, bound_snapshot=bound_snapshot: self._refresh_traceability_after_generation(prior_callback, snapshot_id=bound_snapshot)
+                    completed_stages = tuple(reached_document_stages)
+                    success_callback = lambda: self._refresh_traceability_after_generation(
+                        prior_callback, snapshot_id=bound_snapshot, completed_stages=completed_stages,
+                    )
                 if code != 0:
                     stopped_stage = re.search(
                         r"^\[[^\]]+\]\s+STOP at stage\s+(2a|[0-7])\b",
@@ -4214,7 +4750,7 @@ class WorkflowGUI:
                         self.append_chat(f"GUI: {label} failed: {failure_reason}")
                     if "downstream snapshot coherence blocked" in "".join(output_lines).lower() or "block_downstream" in "".join(output_lines).lower():
                         self.root.after(0, self._show_downstream_block_dialog, output_lines, cmd)
-                    if "manual table-row review required" in "".join(output_lines).lower():
+                    if self._manual_table_review_reported(output_lines):
                         self.root.after(0, self._show_table_row_manual_review_dialog)
                 self._set_status("Idle")
             except Exception as exc:
@@ -4226,11 +4762,13 @@ class WorkflowGUI:
                 includes_ipos = stage in {"6", "7"} or last_stage in {"6", "7"}
                 if "--to-stage" in cmd:
                     includes_ipos = includes_ipos or str(cmd[cmd.index("--to-stage") + 1]) in {"6", "7"}
-                if includes_ipos:
+                if reached_ipos_stages:
                     self._append_ipos_blocker_report_evidence(cmd, run_context={
                         "started_at": started_at.timestamp(), "finished_at": datetime.now().astimezone().timestamp(),
                         "exit_code": code, "stages": reached_ipos_stages,
                         "block": str(cmd[cmd.index("--block") + 1]) if "--block" in cmd else None})
+                elif includes_ipos:
+                    self.append_log("[REPORT] IPOS blocker report skipped: no IPOS stage was executed in this run.")
                 if is_stage6_run:
                     finished_at = datetime.now().astimezone()
                     elapsed = finished_at - started_at
@@ -4243,13 +4781,18 @@ class WorkflowGUI:
                 self.set_active_stage(None)
                 self.current_process = None
                 self.is_running = False
+                self.root.after(0, self._finish_process_activity, code)
                 if success_callback is not None:
                     self.root.after(0, success_callback)
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _refresh_traceability_after_generation(self, prior_callback=None, *, snapshot_id=None) -> None:
+    def _refresh_traceability_after_generation(
+        self, prior_callback=None, *, snapshot_id=None, completed_stages: tuple[str, ...] | None = None,
+    ) -> None:
         """Refresh derived hierarchy reports before updating the GUI after generation."""
+        from generate_snapshot_reports import HIERARCHY_REPORTS, available_hierarchy_reports, scoped_hierarchy_reports
+
         snapshot_id = snapshot_id or getattr(self, "workflow_snapshot_id", None) or self._latest_approved_snapshot_id()
         if snapshot_id is None:
             self.append_chat("GUI: No approved snapshot is available for derived report refresh.")
@@ -4259,19 +4802,34 @@ class WorkflowGUI:
             str(SCRIPTS_DIR / "generate_snapshot_reports.py"),
             "--snapshot-id", snapshot_id,
             "--report",
-            "all",
+            "available",
         ]
-        self._run_command_async(
-            report_command,
-            "Refresh snapshot traceability reports",
-            on_success=lambda: self._run_command_async(
+        for stage in completed_stages or ():
+            report_command.extend(("--completed-stage", stage))
+
+        def refresh_hierarchy_coverage():
+            if (len(scoped_hierarchy_reports(completed_stages)) != len(HIERARCHY_REPORTS)
+                    or len(available_hierarchy_reports(REPO_ROOT, snapshot_id, completed_stages=completed_stages)) != len(HIERARCHY_REPORTS)):
+                self.append_log("[REPORT] Full hierarchy coverage deferred: outside run scope or no matching matrices.")
+                if prior_callback is not None:
+                    prior_callback()
+                return
+            self._run_command_async(
                 [PYTHON_EXE, str(SCRIPTS_DIR / "traceability_hierarchy_coverage.py"), "--snapshot-id", snapshot_id],
                 "Refresh hierarchy coverage report",
                 on_success=prior_callback,
-            ),
+            )
+
+        self._run_command_async(
+            report_command,
+            "Refresh snapshot traceability reports",
+            on_success=refresh_hierarchy_coverage,
         )
 
     def run_stage_script(self, stage: str) -> None:
+        if stage == "6":
+            self._show_stage6_scope_dialog()
+            return
         cmd = [PYTHON_EXE, str(SCRIPTS_DIR / "workflow_cli.py"), "run", "--stage", stage]
         if stage in {"3", "4", "5", "6", "7"}:
             snapshot_id = getattr(self, "workflow_snapshot_id", None) or self._latest_approved_snapshot_id()
@@ -4315,6 +4873,270 @@ class WorkflowGUI:
             approval_after_success=False,
             on_success=on_success,
         )
+
+    def _start_protocol_specification_import(self, source_path, metadata, *, parent, on_success) -> None:
+        if self.is_running:
+            messagebox.showwarning("Busy", "Finish the current command before importing a protocol.", parent=parent)
+            return
+        source = Path(source_path).expanduser()
+        source = (source if source.is_absolute() else REPO_ROOT / source).resolve()
+        if not source.is_file() or source.suffix.casefold() != ".pdf":
+            self._show_error("Protocol Specification", "Choose an existing protocol PDF using Browse or the path field.", parent=parent)
+            return
+        if not metadata["protocol_type"].strip():
+            self._show_error("Protocol Specification", "Enter the protocol type.", parent=parent)
+            return
+        command = [
+            PYTHON_EXE, str(SCRIPTS_DIR / "manage_protocol_specifications.py"), "import",
+            "--repo-root", str(REPO_ROOT), "--source", str(source),
+            "--protocol-type", metadata["protocol_type"].strip(),
+            "--user-id", runtime_user_name(),
+        ]
+        for field in ("variant", "specification_id", "revision", "title"):
+            command.extend(["--" + field.replace("_", "-"), metadata[field].strip()])
+        self._run_command_async(command, "Import protocol reference " + source.name, on_success=on_success)
+
+    def _show_protocol_specifications_dialog(self) -> None:
+        from sqlite3 import Error as SQLiteError
+        from retrieval.protocol_specifications import (
+            list_protocol_specifications, protocol_library_settings, protocol_page_catalogue,
+            protocol_page_evidence, protocol_review_packet, query_protocol_specifications,
+        )
+        from retrieval.protocol_quality import protocol_readability_report
+
+        try:
+            settings = protocol_library_settings(REPO_ROOT)
+            settings["library_path"].mkdir(parents=True, exist_ok=True)
+        except (OSError, ValueError, SQLiteError) as exc:
+            self._show_error("Protocol Specifications", str(exc), parent=self.root)
+            return
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Protocol Specifications - Reference Library")
+        dialog.transient(self.root)
+        dialog.geometry("1050x720")
+        dialog.minsize(760, 580)
+        frame = ttk.Frame(dialog, padding=12)
+        frame.pack(fill=tk.BOTH, expand=True)
+        frame.columnconfigure(1, weight=1)
+        frame.rowconfigure(9, weight=1)
+        ttk.Label(frame, text="Protocol reference library", font=("Segoe UI", 13, "bold")).grid(
+            row=0, column=0, columnspan=3, sticky=tk.W,
+        )
+        fields = {
+            "source": tk.StringVar(value=str(settings["library_path"])),
+            "protocol_type": tk.StringVar(value=settings["protocol_types"][0]),
+            "variant": tk.StringVar(), "specification_id": tk.StringVar(),
+            "revision": tk.StringVar(), "title": tk.StringVar(),
+        }
+        for number, (name, label) in enumerate((
+            ("source", "Source PDF path:"), ("protocol_type", "Protocol type:"),
+            ("variant", "Variant / document scope:"), ("specification_id", "Specification ID:"),
+            ("revision", "Revision:"), ("title", "Document title:"),
+        ), 1):
+            ttk.Label(frame, text=label).grid(row=number, column=0, sticky=tk.W, pady=3)
+            if name == "protocol_type":
+                control = ttk.Combobox(frame, textvariable=fields[name], values=settings["protocol_types"])
+            else:
+                control = ttk.Entry(frame, textvariable=fields[name])
+            control.grid(row=number, column=1, columnspan=1 if name == "source" else 2, sticky=tk.EW, pady=3)
+
+        def browse() -> None:
+            current = Path(fields["source"].get()).expanduser()
+            directory = current if current.is_dir() else current.parent
+            selected = filedialog.askopenfilename(
+                title="Choose protocol specification PDF", parent=dialog,
+                initialdir=str(directory if directory.is_dir() else settings["library_path"]),
+                filetypes=(("PDF files", "*.pdf"),),
+            )
+            if selected:
+                fields["source"].set(selected)
+
+        ttk.Button(frame, text="Browse...", command=browse).grid(row=1, column=2, padx=(8, 0))
+        ttk.Label(
+            frame,
+            text="Shared RAG: " + str(settings["database_path"]) + "\n"
+                 "Text, tables, timing diagrams and source graphics are cached once. "
+                 "Import requires no user approval and automatically creates Excel diagnostics. "
+                 "Missing identity and interpretation limits are reported; project applicability is separate. "
+                 "No project requirements are searched for or created.",
+            wraplength=950, justify=tk.LEFT,
+        ).grid(row=7, column=0, columnspan=3, sticky=tk.EW, pady=(8, 6))
+        actions = ttk.Frame(frame)
+        actions.grid(row=8, column=0, columnspan=3, sticky=tk.EW, pady=(0, 8))
+        library_frame = ttk.Frame(frame)
+        library_frame.grid(row=9, column=0, columnspan=3, sticky=tk.NSEW)
+        tree = ttk.Treeview(
+            library_frame, columns=("variant", "revision", "status", "pages", "title"),
+            show="tree headings", height=9,
+        )
+        tree.heading("#0", text="Protocol / specification")
+        for name, title, width in (
+            ("variant", "Variant / scope", 170), ("revision", "Revision", 75),
+            ("status", "Reference status", 160), ("pages", "Pages", 55), ("title", "Title", 260),
+        ):
+            tree.heading(name, text=title)
+            tree.column(name, width=width, minwidth=50)
+        scroll = ttk.Scrollbar(library_frame, orient=tk.VERTICAL, command=tree.yview)
+        horizontal = ttk.Scrollbar(library_frame, orient=tk.HORIZONTAL, command=tree.xview)
+        tree.configure(yscrollcommand=scroll.set, xscrollcommand=horizontal.set)
+        tree.grid(row=0, column=0, sticky=tk.NSEW)
+        scroll.grid(row=0, column=1, sticky=tk.NS)
+        horizontal.grid(row=1, column=0, sticky=tk.EW)
+        library_frame.columnconfigure(0, weight=1)
+        library_frame.rowconfigure(0, weight=1)
+        references = {}
+
+        def refresh() -> None:
+            if not dialog.winfo_exists():
+                return
+            try:
+                loaded = list_protocol_specifications(REPO_ROOT)
+            except (OSError, ValueError, SQLiteError) as exc:
+                self._show_error("Protocol Specifications", str(exc), parent=dialog)
+                return
+            references.clear()
+            for item in tree.get_children():
+                tree.delete(item)
+            for reference in loaded:
+                references[reference["reference_id"]] = reference
+                group = "type-" + reference["protocol_key"]
+                if not tree.exists(group):
+                    tree.insert("", tk.END, iid=group, text=reference["protocol_type"], open=True)
+                tree.insert(group, tk.END, iid=reference["reference_id"],
+                            text=reference["specification_id"] or reference["original_filename"],
+                            values=(reference["variant"], reference["revision"],
+                                    reference["status"] + " / " + reference["identity_status"],
+                                    reference["page_count"], reference["title"]))
+
+        def selected_reference():
+            selection = tree.selection()
+            if not selection or selection[0] not in references:
+                raise ValueError("Select an imported protocol document, not only its protocol group.")
+            return references[selection[0]]
+
+        def select_identity(_event=None) -> None:
+            selection = tree.selection()
+            if selection and selection[0] in references:
+                reference = references[selection[0]]
+                for name in ("protocol_type", "variant", "specification_id", "revision", "title"):
+                    fields[name].set(reference[name])
+
+        tree.bind("<<TreeviewSelect>>", select_identity)
+
+        def imported() -> None:
+            refresh()
+            self.append_chat("GUI: Protocol reference imported and available without approval. Use Open Excel Report for automatic diagnostics. Project requirements and applicability are unchanged.")
+            if dialog.winfo_exists():
+                messagebox.showinfo(
+                    "Protocol Import Complete",
+                    "The reference is imported and its Excel diagnostics report was generated automatically.\n\n"
+                    "Select the document in the library and click Open Excel Report to open it. "
+                    "No user approval of the standard is required.",
+                    parent=dialog,
+                )
+
+        ttk.Button(actions, text="Import Protocol Specification", command=lambda: self._start_protocol_specification_import(
+            fields["source"].get(), {name: value.get() for name, value in fields.items() if name != "source"},
+            parent=dialog, on_success=imported,
+        )).pack(side=tk.LEFT)
+        ttk.Button(actions, text="Refresh Library", command=refresh).pack(side=tk.LEFT, padx=8)
+
+        def declare_identity() -> None:
+            try:
+                reference = selected_reference()
+                if not all(fields[name].get().strip() for name in ("variant", "specification_id", "revision")):
+                    raise ValueError("Enter variant/document scope, specification ID and revision first.")
+            except ValueError as exc:
+                self._show_error("Protocol Identity", str(exc), parent=dialog)
+                return
+            command = [
+                PYTHON_EXE, str(SCRIPTS_DIR / "manage_protocol_specifications.py"), "identify",
+                "--repo-root", str(REPO_ROOT), "--reference-id", reference["reference_id"],
+                "--user-id", runtime_user_name(),
+            ]
+            for name in ("variant", "specification_id", "revision", "title"):
+                command.extend(["--" + name.replace("_", "-"), fields[name].get().strip()])
+            self._run_command_async(command, "Declare protocol reference identity", on_success=refresh)
+
+        ttk.Button(actions, text="Save Selected Identity", command=declare_identity).pack(side=tk.LEFT)
+
+        def show_text(title, text) -> None:
+            window = tk.Toplevel(dialog)
+            window.title(title)
+            window.geometry("1000x700")
+            content = tk.Text(window, wrap=tk.WORD)
+            scrollbar = ttk.Scrollbar(window, orient=tk.VERTICAL, command=content.yview)
+            content.configure(yscrollcommand=scrollbar.set)
+            scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+            content.pack(fill=tk.BOTH, expand=True)
+            content.insert("1.0", text)
+            content.configure(state=tk.DISABLED)
+
+        def inspect() -> None:
+            try:
+                reference = selected_reference()
+                packet = protocol_review_packet(REPO_ROOT, reference["reference_id"])
+                display = {key: packet[key] for key in (
+                    "reference", "authority", "import_readability", "protocol_semantics", "draft_analysis",
+                    "graphical_evidence", "source_inventory", "identity_reading_pages",
+                ) if key in packet}
+                show_text("Protocol Reference Evidence", json.dumps(display, indent=2, ensure_ascii=False))
+            except (OSError, ValueError, SQLiteError) as exc:
+                self._show_error("Protocol Source Evidence", str(exc), parent=dialog)
+
+        ttk.Button(actions, text="View Cached Evidence", command=inspect).pack(side=tk.LEFT, padx=8)
+
+        def diagnostics() -> None:
+            try:
+                reference = selected_reference()
+                report = protocol_readability_report(REPO_ROOT, reference["reference_id"])
+                os.startfile(report["excel_report"])
+            except (OSError, ValueError, SQLiteError, RuntimeError) as exc:
+                self._show_error("Protocol Readability Report", str(exc), parent=dialog)
+
+        ttk.Button(actions, text="Open Excel Report", command=diagnostics).pack(side=tk.LEFT)
+        query_row = ttk.Frame(frame)
+        query_row.grid(row=10, column=0, columnspan=3, sticky=tk.EW, pady=(10, 5))
+        query_row.columnconfigure(1, weight=1)
+        query = tk.StringVar()
+        page = tk.StringVar(value="1")
+        ttk.Label(query_row, text="Selected-reference query:").grid(row=0, column=0, sticky=tk.W)
+        ttk.Entry(query_row, textvariable=query).grid(row=0, column=1, sticky=tk.EW, padx=6)
+
+        def search() -> None:
+            try:
+                reference = selected_reference()
+                result = query_protocol_specifications(
+                    REPO_ROOT, reference["protocol_type"], reference["reference_id"], query.get(),
+                )
+                show_text("Protocol RAG Query - Reference Evidence", json.dumps(result, indent=2, ensure_ascii=False))
+            except (OSError, ValueError, SQLiteError, RuntimeError) as exc:
+                self._show_error("Protocol RAG Query", str(exc), parent=dialog)
+
+        ttk.Button(query_row, text="Query RAG", command=search).grid(row=0, column=2)
+        ttk.Label(query_row, text="Source PDF page:").grid(row=1, column=0, sticky=tk.W, pady=8)
+        ttk.Entry(query_row, textvariable=page, width=8).grid(row=1, column=1, sticky=tk.W, padx=6)
+
+        def view_page() -> None:
+            try:
+                from cached_document_viewer import CachedDocumentViewer
+
+                reference = selected_reference()
+                catalogue = protocol_page_catalogue(REPO_ROOT, reference["reference_id"])
+                CachedDocumentViewer(
+                    dialog, title="Cached Protocol - " + (reference["specification_id"] or reference["original_filename"])
+                    + " " + reference["revision"],
+                    page_sizes=[(item["pixel_width"], item["pixel_height"]) for item in catalogue],
+                    initial_page=int(page.get()),
+                    load_page=lambda number: protocol_page_evidence(REPO_ROOT, reference["reference_id"], number)["page_png"],
+                    on_error=lambda message: self._show_error("Protocol Cached Page", message, parent=dialog),
+                )
+            except (OSError, ValueError, SQLiteError, RuntimeError, ImportError) as exc:
+                self._show_error("Protocol Cached Page", str(exc), parent=dialog)
+
+        ttk.Button(query_row, text="View Cached Page Image", command=view_page).grid(row=1, column=2)
+        ttk.Button(frame, text="Close", command=dialog.destroy).grid(row=11, column=2, sticky=tk.E, pady=5)
+        refresh()
 
     def _show_source_spec_dialog(self) -> None:
         self._hide_hover_help()
@@ -4372,14 +5194,14 @@ class WorkflowGUI:
             source = Path(selected_path.get()).resolve()
             if not source.exists() or source.suffix.lower() not in {".pdf", ".html", ".htm", ".docx"}:
                 self.append_log(f"[GUI] Source Specification: rejected source path {source}.")
-                messagebox.showerror("Source Specification", "Choose an existing PDF, HTML, or DOCX source file.", parent=dialog)
+                self._show_error("Source Specification", "Choose an existing PDF, HTML, or DOCX source file.", parent=dialog)
                 return
             if mode.get() == "primary":
                 context = json.loads(PROJECT_CONTEXT_PATH.read_text(encoding="utf-8")) if PROJECT_CONTEXT_PATH.exists() else {}
                 try:
                     assessment = assess_source(source, context)
                 except Exception as exc:
-                    messagebox.showerror("Primary Source Bootstrap", str(exc), parent=dialog)
+                    self._show_error("Primary Source Bootstrap", str(exc), parent=dialog)
                     return
                 evidence_preview = "\n".join(str(item.get("text", "")) for item in assessment.evidence[:5]) or "No ID evidence detected."
                 proposal = (
@@ -4417,7 +5239,7 @@ class WorkflowGUI:
                 return
             if not revision.get().strip():
                 self.append_log("[GUI] Source Specification: supplementary source rejected because revision is empty.")
-                messagebox.showerror("Source Specification", "Enter a source revision identifier.", parent=dialog)
+                self._show_error("Source Specification", "Enter a source revision identifier.", parent=dialog)
                 return
             self.append_log(
                 f"[GUI] Source Specification: staging supplementary source {source.name} "
@@ -4497,7 +5319,7 @@ class WorkflowGUI:
             with review_csv.open("r", encoding="utf-8-sig", newline="") as handle:
                 rows = list(csv.DictReader(handle))
         except (OSError, RuntimeError, ValueError) as exc:
-            messagebox.showerror("Source Ingestion Review", str(exc), parent=self.root)
+            self._show_error("Source Ingestion Review", str(exc), parent=self.root)
             return
         counts = Counter(row.get("req_class") or row.get("classification", "unknown") for row in rows)
         self._open_mapping_workbook(review_workbook, self.root)
@@ -4524,10 +5346,10 @@ class WorkflowGUI:
         ).pack(anchor=tk.W, pady=(8, 14))
 
         def import_workbook() -> List[Dict[str, str]]:
+            from ingest_source_spec import apply_source_review_colors
+
             if load_workbook is None:
                 raise RuntimeError("openpyxl is required to import the source review workbook.")
-            if PatternFill is None:
-                raise RuntimeError("openpyxl styles are required to preserve review-decision colors.")
             workbook_state = self._close_saved_open_excel_workbook(review_workbook)
             if workbook_state == "same_name_other_path":
                 raise RuntimeError(
@@ -4559,13 +5381,7 @@ class WorkflowGUI:
                 classifications = {row.get("classification", "").strip().lower() for row in imported}
                 if not classifications.issubset({"analog", "digital", "system", "block"}):
                     raise ValueError("Every review row must have classification set to Analog, Digital, System, or Block.")
-                decision_column = headers.index("review_decision") + 1
-                approved_fill = PatternFill("solid", fgColor="E2F0D9")
-                pending_fill = PatternFill("solid", fgColor="FCE4D6")
-                for row_index, imported_row in enumerate(imported, start=2):
-                    sheet.cell(row=row_index, column=decision_column).fill = (
-                        approved_fill if imported_row["review_decision"].casefold() == "approved" else pending_fill
-                    )
+                apply_source_review_colors(sheet)
                 with review_csv.open("w", encoding="utf-8", newline="") as handle:
                     writer = csv.DictWriter(handle, fieldnames=fieldnames)
                     writer.writeheader()
@@ -4596,14 +5412,14 @@ class WorkflowGUI:
                 )
             except PermissionError:
                 self.append_log("[GUI] Supplementary Source Approval: refresh blocked because the workbook is open in Excel.")
-                messagebox.showerror(
+                self._show_error(
                     "Refresh Review Colors",
                     "Close the review workbook in Excel, then refresh the colors.",
                     parent=dialog,
                 )
             except Exception as exc:
                 self.append_log(f"[GUI] Supplementary Source Approval: refresh failed: {exc}")
-                messagebox.showerror("Refresh Review Colors", str(exc), parent=dialog)
+                self._show_error("Refresh Review Colors", str(exc), parent=dialog)
 
         def merge_and_run_stage0() -> None:
             self.append_log("[GUI] Supplementary Source Approval: Update Integrated Source Baseline and Recompute Dependents clicked.")
@@ -4612,7 +5428,7 @@ class WorkflowGUI:
                 self.append_log(f"[GUI] Supplementary Source Approval: imported {len(imported)} workbook rows.")
             except Exception as exc:
                 self.append_log(f"[GUI] Supplementary Source Approval: workbook import failed: {exc}")
-                messagebox.showerror("Supplementary Source Approval", str(exc), parent=dialog)
+                self._show_error("Supplementary Source Approval", str(exc), parent=dialog)
                 return
             approved_count = sum(row.get("review_decision", "").strip().lower() == "approved" for row in imported)
             self.append_log(
@@ -4648,6 +5464,8 @@ class WorkflowGUI:
             )
 
         def accept_all_and_run_stage0() -> None:
+            from ingest_source_spec import apply_source_review_colors
+
             self.append_log("[GUI] Supplementary Source Approval: Accept All Requirement IDs clicked.")
             if not messagebox.askyesno(
                 "Accept All Requirement IDs",
@@ -4659,7 +5477,7 @@ class WorkflowGUI:
                 self.append_log("[GUI] Supplementary Source Approval: Accept All cancelled by user.")
                 return
             if load_workbook is None:
-                messagebox.showerror("Accept All Requirement IDs", "openpyxl is required to update the review workbook.", parent=dialog)
+                self._show_error("Accept All Requirement IDs", "openpyxl is required to update the review workbook.", parent=dialog)
                 return
             try:
                 self.append_log(f"[GUI] Supplementary Source Approval: writing approved to {len(rows)} workbook rows.")
@@ -4677,12 +5495,11 @@ class WorkflowGUI:
                 try:
                     sheet = workbook["Source Ingestion Review"]
                     headers = [str(cell.value or "").strip() for cell in sheet[1]]
-                    decision_column = headers.index("review_decision") + 1
-                    approved_fill = PatternFill("solid", fgColor="E2F0D9") if PatternFill else None
+                    if "review_decision" not in headers:
+                        raise ValueError("Source Ingestion Review has no review_decision column.")
                     for row_index in range(2, sheet.max_row + 1):
-                        sheet.cell(row=row_index, column=decision_column).value = "approved"
-                        if approved_fill is not None:
-                            sheet.cell(row=row_index, column=decision_column).fill = approved_fill
+                        sheet.cell(row=row_index, column=headers.index("review_decision") + 1).value = "approved"
+                    apply_source_review_colors(sheet)
                     workbook.save(review_workbook)
                 finally:
                     workbook.close()
@@ -4692,7 +5509,7 @@ class WorkflowGUI:
                 )
             except PermissionError:
                 self.append_log("[GUI] Supplementary Source Approval: Accept All blocked because the workbook is locked.")
-                messagebox.showerror(
+                self._show_error(
                     "Accept All Requirement IDs",
                     "Save and close the current comparison_results.xlsx in Excel, then click Accept All Requirement IDs again.",
                     parent=dialog,
@@ -4700,7 +5517,7 @@ class WorkflowGUI:
                 return
             except Exception as exc:
                 self.append_log(f"[GUI] Supplementary Source Approval: Accept All failed: {exc}")
-                messagebox.showerror("Accept All Requirement IDs", str(exc), parent=dialog)
+                self._show_error("Accept All Requirement IDs", str(exc), parent=dialog)
                 return
             self.append_log(f"[GUI] Supplementary Source Approval: reopening saved workbook {review_workbook.name}.")
             self._open_mapping_workbook(review_workbook, dialog)
@@ -4733,7 +5550,7 @@ class WorkflowGUI:
                 self._open_mapping_workbook(review_workbook, dialog)
             except (OSError, RuntimeError, ValueError) as exc:
                 self.append_log(f"[GUI] Supplementary Source Approval: workbook reopen blocked: {exc}")
-                messagebox.showerror("Open Review Workbook", str(exc), parent=dialog)
+                self._show_error("Open Review Workbook", str(exc), parent=dialog)
 
         def close_review_dialog() -> None:
             self.append_log("[GUI] Supplementary Source Approval: Close clicked; review menu closed.")
@@ -4767,8 +5584,7 @@ class WorkflowGUI:
         review_csv = REPO_ROOT / "artifacts/stage1_requirements/table_row_review.csv"
         review_request = REPO_ROOT / "artifacts/stage1_requirements/table_row_review_request.md"
         if self.table_review_dialog is not None and self.table_review_dialog.winfo_exists():
-            self.table_review_dialog.lift()
-            self.table_review_dialog.focus_force()
+            self._foreground_gui_window(self.table_review_dialog)
             return
 
         dialog = tk.Toplevel(self.root)
@@ -4795,21 +5611,25 @@ class WorkflowGUI:
 
         def open_review_csv() -> None:
             if not review_csv.exists():
-                messagebox.showerror("Table Row Review", "The table review CSV is missing.", parent=dialog)
+                self._show_error("Table Row Review", "The table review CSV is missing.", parent=dialog)
                 return
             try:
-                subprocess.Popen(["cmd", "/c", "start", "", "excel.exe", str(review_csv)])
+                popen_background(
+                    ["cmd", "/c", "start", "", "excel.exe", str(review_csv)],
+                   )
+                self._request_external_foreground(review_csv, "excel")
             except OSError:
                 try:
                     os.startfile(str(review_csv))
+                    self._request_external_foreground(review_csv, "excel")
                 except OSError as exc:
-                    messagebox.showerror("Table Row Review", str(exc), parent=dialog)
+                    self._show_error("Table Row Review", str(exc), parent=dialog)
 
         def view_request() -> None:
             if review_request.exists():
                 self._on_work_area_select_path(review_request)
             else:
-                messagebox.showerror("Table Row Review", "The review request is missing.", parent=dialog)
+                self._show_error("Table Row Review", "The review request is missing.", parent=dialog)
 
         def accept_review() -> None:
             if not messagebox.askyesno(
@@ -4850,12 +5670,16 @@ class WorkflowGUI:
             )
             return
         try:
-            subprocess.Popen(["cmd", "/c", "start", "", "excel.exe", str(review_csv)])
+            popen_background(
+                ["cmd", "/c", "start", "", "excel.exe", str(review_csv)],
+               )
+            self._request_external_foreground(review_csv, "excel")
         except OSError:
             try:
                 os.startfile(str(review_csv))
+                self._request_external_foreground(review_csv, "excel")
             except OSError as exc:
-                messagebox.showerror("Table Row Review", str(exc), parent=self.root)
+                self._show_error("Table Row Review", str(exc), parent=self.root)
 
     @staticmethod
     def _resolve_gui_stage(stage: str) -> str:
@@ -4864,6 +5688,9 @@ class WorkflowGUI:
 
     def run_stage_cli(self, stage: str) -> None:
         stage = self._resolve_gui_stage(stage)
+        if stage == "6":
+            self._show_stage6_scope_dialog()
+            return
         if stage == "3":
             self._run_stage3_from_latest_snapshot()
             return
@@ -4901,6 +5728,72 @@ class WorkflowGUI:
             f"CLI run stage {stage}",
             stage=stage,
             approval_after_success=stage == "2",
+        )
+
+    def _show_stage6_scope_dialog(self) -> None:
+        from frozen_review import resolve_review_bundle
+        from ipos_documentation import descriptive_blocks
+        from validate_downstream_coherence import resolve_downstream_contract
+
+        if self.is_running:
+            messagebox.showwarning("Busy", "Wait for the current flow to finish.")
+            return
+        selector = self._snapshot_selector_args()
+        if selector is None:
+            return
+        snapshot_id = selector[1]
+        try:
+            contract = resolve_downstream_contract(REPO_ROOT, snapshot_id)
+            profile = resolve_review_bundle(REPO_ROOT, snapshot_id)["architecture_profile"]
+            allocations = (contract.allocation(row["source_req_id"])
+                           for row in contract.requirement_input.rows if row.get("source_req_id"))
+            blocks = {row["approved_block"] for row in allocations
+                      if row.get("owning_target") == "Digital IPOS" and row.get("approved_block")}
+            blocks.update(descriptive_blocks(profile, "digital"))
+        except (RuntimeError, ValueError, OSError, KeyError) as exc:
+            self._show_error("Stage 6 scope", str(exc), parent=self.root)
+            return
+
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Stage 6 Digital IPOS")
+        dialog.transient(self.root)
+        dialog.grab_set()
+        frame = ttk.Frame(dialog, padding=16)
+        frame.pack(fill=tk.BOTH, expand=True)
+        ttk.Label(frame, text=f"Approved snapshot: {snapshot_id}").pack(anchor=tk.W)
+        ttk.Label(frame, text="Choose one block for a scoped update, or explicitly run the full S6 gate."
+                  ).pack(anchor=tk.W, pady=(4, 8))
+        chosen = tk.StringVar()
+        combo = ttk.Combobox(frame, textvariable=chosen, values=sorted(blocks, key=str.casefold),
+                             state="readonly", width=42)
+        combo.pack(fill=tk.X, pady=(0, 10))
+        buttons = ttk.Frame(frame)
+        buttons.pack(fill=tk.X)
+
+        def run(full: bool) -> None:
+            block = None if full else chosen.get()
+            if not full and block not in blocks:
+                messagebox.showwarning("Stage 6 scope", "Select an approved Digital IPOS block.", parent=dialog)
+                return
+            dialog.destroy()
+            self._run_stage6_scope(snapshot_id, block=block)
+
+        ttk.Button(buttons, text="Run selected block", command=lambda: run(False)).pack(side=tk.LEFT)
+        ttk.Button(buttons, text="Run full S6", command=lambda: run(True)).pack(side=tk.LEFT, padx=8)
+        ttk.Button(buttons, text="Cancel", command=dialog.destroy).pack(side=tk.RIGHT)
+
+    def _run_stage6_scope(self, snapshot_id: str, *, block: Optional[str] = None) -> None:
+        if block is not None:
+            self._run_command_async(
+                [PYTHON_EXE, str(SCRIPTS_DIR / "generate_ipos_specs.py"), "--kind", "digital",
+                 "--snapshot-id", snapshot_id, "--block", block],
+                f"Update Digital IPOS block: {block}",
+            )
+            return
+        self._run_command_async(
+            [PYTHON_EXE, str(SCRIPTS_DIR / "workflow_cli.py"), "run", "--stage", "6",
+             "--snapshot-id", snapshot_id, "--prepare-snapshot-inputs"],
+            "CLI run stage 6", stage="6",
         )
 
     @staticmethod
@@ -4995,6 +5888,7 @@ class WorkflowGUI:
         self._run_command_async(
             [PYTHON_EXE, str(SCRIPTS_DIR / "freeze_stage2b_snapshot.py"), "--reviewer", reviewer.strip()],
             "Freeze approved mapping snapshot for Stage 3",
+            stage="s2b",
             on_success=lambda: self._after_snapshot_freeze(self._prepare_stage3_run),
         )
 
@@ -5061,7 +5955,7 @@ class WorkflowGUI:
             f"xlsx={mapping_workbook.resolve()}"
         )
         if not mapping_csv.exists():
-            messagebox.showerror(
+            self._show_error(
                 "Regenerate Review Workbook",
                 "The mapping CSV is missing. Run Stage 2 first to create the review package.",
                 parent=self.root,
@@ -5080,7 +5974,7 @@ class WorkflowGUI:
         workbook_state = self._close_saved_open_excel_workbook(mapping_workbook)
         self.append_log(f"[GUI][EXCEL] Close/save result: {workbook_state or 'not_open'}")
         if workbook_state == "same_name_other_path":
-            messagebox.showerror(
+            self._show_error(
                 "Regenerate Review Workbook",
                 f"Excel has another workbook named {mapping_workbook.name} open from a different folder.",
                 parent=self.root,
@@ -5110,7 +6004,7 @@ class WorkflowGUI:
             )
         except Exception as exc:
             self.append_log(f"[GUI] Review workbook regeneration failed: {exc}")
-            messagebox.showerror("Regenerate Review Workbook", str(exc), parent=self.root)
+            self._show_error("Regenerate Review Workbook", str(exc), parent=self.root)
 
     def run_stage_range_cli(self) -> None:
         start_stage = self._resolve_gui_stage(self.from_stage_var.get())
@@ -5135,7 +6029,7 @@ class WorkflowGUI:
             start_idx = range_order.index(start_stage)
             end_idx = range_order.index(end_stage)
         except ValueError:
-            messagebox.showerror("Invalid stage", "Please select valid start and end stages.")
+            self._show_error("Invalid stage", "Please select valid start and end stages.")
             return
 
         if start_idx > end_idx:
@@ -5185,13 +6079,66 @@ class WorkflowGUI:
             approval_after_success=end_stage == "2",
         )
 
+    def _switch_validation_mode(self) -> None:
+        if self.is_running:
+            messagebox.showwarning("Busy", "Finish the current command before switching workflow roots.", parent=self.root)
+            return
+        if VALIDATION_MODE_PATH.exists():
+            marker = json.loads(VALIDATION_MODE_PATH.read_text(encoding="utf-8"))
+            source = Path(marker["source_root"])
+            if Path(marker["trial_root"]).resolve() != REPO_ROOT.resolve():
+                self._show_error("Validation Mode", "The validation marker does not match this workflow root.", parent=self.root)
+                return
+            popen_background(
+                [PYTHON_EXE, str(source / "scripts" / "workflow_gui.py")], cwd=source,
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            self.root.destroy()
+            return
+        from validation_trial import find_validation_trial
+
+        try:
+            existing_trial = find_validation_trial(REPO_ROOT)
+        except (OSError, ValueError, KeyError) as exc:
+            self._show_error("Validation Mode", str(exc), parent=self.root)
+            return
+        if existing_trial is not None:
+            popen_background(
+                [PYTHON_EXE, str(existing_trial / "scripts" / "workflow_gui.py")],
+                cwd=existing_trial, stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            self.append_log(f"[GUI] Opening existing validation workspace: {existing_trial}")
+            self.root.iconify()
+            return
+        candidates = sorted((REPO_ROOT / "artifacts" / "validation").glob(
+            "graphical_evidence_pilot_*/architecture_mapping_preview_pilot.xlsx",
+        ))
+        selected = filedialog.askopenfilename(
+            title="Select the pilot workbook for the isolated validation trial",
+            initialdir=str(candidates[-1].parent if candidates else REPO_ROOT / "artifacts" / "validation"),
+            initialfile="architecture_mapping_preview_pilot.xlsx",
+            filetypes=[("Excel workbooks", "*.xlsx")], parent=self.root,
+        )
+        if not selected:
+            return
+        trial = REPO_ROOT / "artifacts" / "validation" / ("workflow_trial_" + datetime.now().strftime("%Y%m%d_%H%M%S"))
+        self._run_command_async(
+            [PYTHON_EXE, str(SCRIPTS_DIR / "validation_trial.py"),
+             "--source-root", str(REPO_ROOT), "--trial-root", str(trial),
+             "--pilot-workbook", selected, "--open-gui"],
+            "Prepare isolated Validation Test Mode", on_success=self.root.iconify,
+        )
+
     def _show_architecture_map_review_dialog(self) -> None:
         preview_dir = REPO_ROOT / "artifacts/stage1_specs"
         mapping_csv = preview_dir / "architecture_mapping_preview.csv"
+        mapping_workbook = preview_dir / "architecture_mapping_preview.xlsx"
         mapping_markdown = preview_dir / "architecture_mapping_preview.md"
         approved_profile = REPO_ROOT / "config/stage2_mirco_arc_profile.json"
 
         decisions = Counter()
+        csv_decisions_by_id = {}
         total_rows = 0
         csv_problem = ""
         if mapping_csv.exists():
@@ -5201,8 +6148,63 @@ class WorkflowGUI:
                         total_rows += 1
                         decision = (row.get("review_decision") or "blank").strip().lower() or "blank"
                         decisions[decision] += 1
+                        requirement_id = (row.get("requirement_id") or "").strip()
+                        if requirement_id:
+                            csv_decisions_by_id[requirement_id] = decision
             except Exception as exc:
                 csv_problem = str(exc)
+
+        workbook_decisions = Counter()
+        workbook_decisions_by_id = {}
+        workbook_rows = 0
+        workbook_problem = ""
+        if mapping_workbook.exists():
+            try:
+                from zipfile import BadZipFile
+                from openpyxl.utils.exceptions import InvalidFileException
+
+                if load_workbook is None:
+                    raise RuntimeError("openpyxl is unavailable.")
+                review_workbook = load_workbook(mapping_workbook, read_only=True, data_only=True)
+                try:
+                    if "Architecture Mapping Review" not in review_workbook.sheetnames:
+                        raise ValueError("Architecture Mapping Review sheet is missing.")
+                    worksheet = review_workbook["Architecture Mapping Review"]
+                    headers = [str(cell.value or "").strip() for cell in worksheet[1]]
+                    if "requirement_id" not in headers or "review_decision" not in headers:
+                        raise ValueError("Architecture Mapping Review is missing review columns.")
+                    id_column = headers.index("requirement_id")
+                    decision_column = headers.index("review_decision")
+                    for row in worksheet.iter_rows(min_row=2, values_only=True):
+                        if not any(value not in (None, "") for value in row):
+                            continue
+                        workbook_rows += 1
+                        requirement_id = str(row[id_column] or "").strip()
+                        decision = str(row[decision_column] or "blank").strip().lower() or "blank"
+                        workbook_decisions[decision] += 1
+                        if requirement_id:
+                            workbook_decisions_by_id[requirement_id] = decision
+                finally:
+                    review_workbook.close()
+            except (OSError, ValueError, KeyError, BadZipFile, InvalidFileException, RuntimeError) as exc:
+                workbook_problem = str(exc)
+
+        decision_mismatches = sorted(
+            (requirement_id, csv_decision, workbook_decisions_by_id[requirement_id])
+            for requirement_id, csv_decision in csv_decisions_by_id.items()
+            if requirement_id in workbook_decisions_by_id
+            and csv_decision != workbook_decisions_by_id[requirement_id]
+        )
+        if decision_mismatches:
+            mismatch_details = "; ".join(
+                f"{requirement_id}: CSV={csv_decision}, XLSX={workbook_decision}"
+                for requirement_id, csv_decision, workbook_decision in decision_mismatches
+            )
+            self.append_log(
+                "[GATE] REVIEW STATUS MISMATCH: Architecture Mapping Review; "
+                f"XLSX rows={workbook_rows} {dict(workbook_decisions)}; "
+                f"CSV rows={total_rows} {dict(decisions)}; {mismatch_details}"
+            )
 
         gate_status = "not recorded"
         reviewer = ""
@@ -5222,15 +6224,37 @@ class WorkflowGUI:
         frame.pack(fill=tk.BOTH, expand=True)
 
         ttk.Label(frame, text="Architecture Mapping Review", font=("Segoe UI", 13, "bold")).pack(anchor=tk.W)
-        if not mapping_csv.exists():
+        if mapping_workbook.exists() and not workbook_problem:
+            workbook_decision_text = ", ".join(
+                f"{decision}: {count}" for decision, count in sorted(workbook_decisions.items())
+            ) or "no decisions"
+            csv_decision_text = ", ".join(
+                f"{decision}: {count}" for decision, count in sorted(decisions.items())
+            ) or "no decisions"
+            review_text = (
+                f"Workbook review decisions ({workbook_rows} rows): {workbook_decision_text}\n"
+                f"Managed CSV ({total_rows} rows): {csv_decision_text}"
+            )
+            if decision_mismatches:
+                review_text += (
+                    "\nWorkbook and CSV differ; the Execution Log lists the affected requirement IDs."
+                )
+            elif csv_problem:
+                review_text += f"\nManaged CSV could not be read: {csv_problem}"
+        elif not mapping_csv.exists() and not mapping_workbook.exists():
             review_text = "Mapping CSV: not generated. Run Stage 2 to create the review package."
+        elif workbook_problem:
+            review_text = (
+                f"Architecture Map workbook: could not read review decisions ({workbook_problem})\n"
+                f"Managed CSV: {total_rows} rows; {dict(decisions)}"
+            )
         elif csv_problem:
             review_text = f"Mapping CSV: could not read review decisions ({csv_problem})"
         else:
             decision_text = ", ".join(
                 f"{decision}: {count}" for decision, count in sorted(decisions.items())
             ) or "no decisions"
-            review_text = f"CSV review decisions ({total_rows} rows): {decision_text}"
+            review_text = f"Managed CSV review decisions ({total_rows} rows): {decision_text}"
         ttk.Label(frame, text=review_text, wraplength=590, justify=tk.LEFT).pack(anchor=tk.W, pady=(8, 2))
 
         gate_text = f"Stage 2A gate decision: {gate_status}"
@@ -5256,15 +6280,19 @@ class WorkflowGUI:
 
         def open_csv_in_excel() -> None:
             if not mapping_csv.exists():
-                messagebox.showerror("Open Mapping CSV", "Mapping preview CSV is missing.", parent=dialog)
+                self._show_error("Open Mapping CSV", "Mapping preview CSV is missing.", parent=dialog)
                 return
             try:
-                subprocess.Popen(["cmd", "/c", "start", "", "excel.exe", str(mapping_csv)])
+                popen_background(
+                    ["cmd", "/c", "start", "", "excel.exe", str(mapping_csv)],
+                   )
+                self._request_external_foreground(mapping_csv, "excel")
             except OSError:
                 try:
                     os.startfile(str(mapping_csv))
+                    self._request_external_foreground(mapping_csv, "excel")
                 except OSError as exc:
-                    messagebox.showerror("Open Mapping CSV", str(exc), parent=dialog)
+                    self._show_error("Open Mapping CSV", str(exc), parent=dialog)
 
         ttk.Button(buttons, text="Open CSV in Excel", command=open_csv_in_excel, width=20).pack(side=tk.LEFT, padx=(8, 0))
         ttk.Button(
@@ -5274,16 +6302,267 @@ class WorkflowGUI:
             width=28,
         ).pack(side=tk.LEFT, padx=(8, 0))
 
+    def _open_analyzed_figure_image(self, workbook_path: Path, row: dict[str, str], parent=None) -> None:
+        from graphical_evidence_pilot import reviewed_image_path
+
+        try:
+            image_path = reviewed_image_path(workbook_path, row)
+            os.startfile(str(image_path))
+            self.append_log(f"[GUI] Opened analyzed figure image: {image_path}")
+        except (OSError, ValueError) as exc:
+            self._show_error("Open Analyzed Image", str(exc), parent=parent or self.root)
+
+    def _compile_first_figure_draft(self, workbook_path: Path, parent=None) -> None:
+        from graphical_evidence_pilot import compile_first_figure_draft
+        from sqlite3 import Error as SQLiteError
+        from zipfile import BadZipFile
+
+        parent = parent or self.root
+        if self.is_running:
+            messagebox.showwarning("Busy", "Finish the current command before compiling a figure draft.", parent=parent)
+            return
+        user_id = simpledialog.askstring(
+            "1st draft compile",
+            "Save and close Excel first.\nUser ID for draft preparation (no approval is granted):",
+            parent=parent,
+        )
+        if user_id is None:
+            return
+        try:
+            result = compile_first_figure_draft(REPO_ROOT, workbook_path, user_id)
+        except (OSError, ValueError, RuntimeError, BadZipFile, SQLiteError) as exc:
+            self._show_error("1st draft compile", str(exc), parent=parent)
+            return
+        self.append_log(
+            f"[GUI] Figure draft prepared by {result['prepared_by']}: "
+            f"{result['updated_rows']} rows updated; no approval granted. Workbook: {workbook_path}"
+        )
+        if result.get("audit_report"):
+            self.append_log("[REPORT] Open Review Audit Report: " + result["audit_report"])
+        messagebox.showinfo(
+            "1st draft compile",
+            f"{result['updated_rows']} rows prefilled for review.\n"
+            f"{result['preserved_reviewed_rows']} reviewed/rejected rows preserved.\n"
+            f"{len(result['unresolved'])} scopes remain unresolved.\n\n"
+            f"{result.get('description_rewrites', 0)} source-context descriptions rewritten.\n"
+            f"{result.get('interpretation_crosscheck', {}).get('interpretation_gap_count', 0)} "
+            "interpretation gaps are documented in the separate, non-blocking audit report linked above.\n"
+            "Mapping completeness is not semantic completeness or approval.\n\n"
+            f"{result.get('mapping_references', 0)} RAG source references are available in mapping_reference.\n"
+            "Open Figure Review in Excel to review the proposals. "
+            "Description / additional_evidence are draft defaults only; existing Requirement proposals "
+            "and human choices are preserved. AF and AJ still require your explicit decisions.",
+            parent=parent,
+        )
+
+    def _watch_default_figure_review(self) -> None:
+        if not VALIDATION_MODE_PATH.exists():
+            return
+        try:
+            marker = json.loads(VALIDATION_MODE_PATH.read_text(encoding="utf-8"))
+            workbook = Path(marker.get(
+                "mapping_workbook", str(REPO_ROOT / "artifacts" / "stage1_specs" / "architecture_mapping_preview.xlsx"),
+            )).resolve()
+            if REPO_ROOT.resolve() not in workbook.parents:
+                raise ValueError("The configured figure review workbook is outside this workflow root.")
+            if workbook.is_file():
+                self._watch_saved_figure_review(workbook)
+        except (OSError, ValueError) as exc:
+            self._show_error("Automatic Figure Review Validation", str(exc), parent=self.root)
+
+    def _watch_saved_figure_review(self, workbook_path: Path) -> None:
+        from sqlite3 import Error as SQLiteError
+        from zipfile import BadZipFile
+        from graphical_evidence_pilot import inspect_saved_figure_review, refresh_saved_figure_review
+
+        workbook_path = workbook_path.resolve()
+        if workbook_path.suffix.casefold() != ".xlsx" or REPO_ROOT.resolve() not in workbook_path.parents or not (
+            (REPO_ROOT / "artifacts" / "validation").resolve() in workbook_path.parents
+            or VALIDATION_MODE_PATH.exists()
+        ):
+            return
+        if not hasattr(self, "_figure_review_watches"):
+            self._figure_review_watches = {}
+            self.root.bind("<Destroy>", self._cancel_figure_review_watches, add="+")
+        if workbook_path in self._figure_review_watches:
+            return
+        self._figure_review_watches[workbook_path] = None
+        last_signature = None
+
+        def poll() -> None:
+            nonlocal last_signature
+            self._figure_review_watches[workbook_path] = None
+            signature = None
+            try:
+                if not self.is_running and not workbook_path.with_name("~$" + workbook_path.name).exists():
+                    stat = workbook_path.stat()
+                    signature = (stat.st_mtime_ns, stat.st_size)
+                    if signature != last_signature:
+                        status = inspect_saved_figure_review(workbook_path)
+                        if not status["has_figure_review"]:
+                            self._figure_review_watches.pop(workbook_path, None)
+                            return
+                        if status["needs_validation"]:
+                            result = refresh_saved_figure_review(REPO_ROOT, workbook_path)
+                            status = result["approval_status"]
+                            self.append_log(
+                                f"[GUI][FIGURE] Saved/closed workbook validated automatically: "
+                                f"{status['validated_approval_count']}/{status['active_review_count']} "
+                                f"figure rows approved (green). {workbook_path}"
+                            )
+                        if status["invalid_approvals"]:
+                            details = "\n".join(
+                                item["figure"] + ": " + "; ".join(item["errors"])
+                                for item in status["invalid_approvals"]
+                            )
+                            self._show_error("Figure Approval Validation", details, parent=self.root)
+                        stat = workbook_path.stat()
+                        last_signature = None if status["needs_validation"] else (stat.st_mtime_ns, stat.st_size)
+            except (OSError, ValueError, BadZipFile, SQLiteError) as exc:
+                last_signature = signature
+                self._show_error(
+                    "Automatic Figure Review Validation",
+                    f"{exc}\nCorrect the reported problem and save/close Excel again.",
+                    parent=self.root,
+                )
+                if signature is None:
+                    self._figure_review_watches.pop(workbook_path, None)
+                    return
+            self._figure_review_watches[workbook_path] = self.root.after(1000, poll)
+
+        poll()
+
+    def _cancel_figure_review_watches(self, event) -> None:
+        if event.widget is not self.root:
+            return
+        for job in getattr(self, "_figure_review_watches", {}).values():
+            if job is not None:
+                self.root.after_cancel(job)
+        self._figure_review_watches.clear()
+
+    def _show_figure_image_review_dialog(self, workbook_path: Optional[Path] = None) -> None:
+        from graphical_evidence_pilot import _read_review_rows
+        from wrapped_review_table import WrappedReviewTable
+        from zipfile import BadZipFile
+
+        if workbook_path is None:
+            if VALIDATION_MODE_PATH.exists():
+                workbook_path = REPO_ROOT / "artifacts" / "stage1_specs" / "architecture_mapping_preview.xlsx"
+        if workbook_path is None:
+            validation_dir = REPO_ROOT / "artifacts" / "validation"
+            pilots = sorted(validation_dir.glob("graphical_evidence_pilot_*/architecture_mapping_preview_pilot.xlsx"))
+            selected = filedialog.askopenfilename(
+                title="Open Isolated Figure Review Workbook",
+                initialdir=str(pilots[-1].parent if pilots else validation_dir),
+                initialfile="architecture_mapping_preview_pilot.xlsx",
+                filetypes=[("Excel workbooks", "*.xlsx")],
+                parent=self.root,
+            )
+            if not selected:
+                return
+            workbook_path = Path(selected)
+        try:
+            self._watch_saved_figure_review(workbook_path)
+            rows = [
+                row for row in _read_review_rows(workbook_path)
+                if row["record_state"] == "active"
+            ]
+            if not rows:
+                raise ValueError("The selected workbook has no active Figure Requirements Review rows.")
+        except (OSError, ValueError, BadZipFile) as exc:
+            self._show_error("Figure Image Review", str(exc), parent=self.root)
+            return
+
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Figure Image Review - Isolated Pilot")
+        dialog.transient(self.root)
+        dialog.geometry("1050x520")
+        dialog.minsize(900, 420)
+        frame = ttk.Frame(dialog, padding=12)
+        frame.pack(fill=tk.BOTH, expand=True)
+        ttk.Label(
+            frame,
+            text=f"{workbook_path}\nSelect a row and open its analyzed image, or double-click the row. "
+                 "Excel has the same image links. Saved changes are validated automatically after Excel closes. "
+                 "Image-only publication uses verified source images/captions and approved placement; "
+                 "U/V image descriptions and text approval are not publication inputs. "
+                 "Refresh Saved Review only reloads this window; no snapshot or generation gate is changed.",
+            wraplength=980,
+        ).pack(anchor=tk.W, pady=(0, 10))
+        table_frame = ttk.Frame(frame)
+        table_frame.pack(fill=tk.BOTH, expand=True)
+        by_id = {row["candidate_id"]: row for row in rows}
+        table = WrappedReviewTable(table_frame, (
+            ("source", "Source PDF", 170), ("page", "Page", 45),
+            ("caption", "Reviewed Caption", 250), ("class", "Content Class", 100),
+            ("statement", "Candidate Text", 400),
+        ), on_open=lambda identity: self._open_analyzed_figure_image(workbook_path, by_id[identity], parent=dialog))
+        table.pack(fill=tk.BOTH, expand=True)
+        for row in rows:
+            table.add_row(row["candidate_id"], (
+                Path(row["source_file"]).name, row["page"],
+                row["review_caption"] or row["figure_label"],
+                row["content_class"], row["candidate_statement"],
+            ))
+
+        def open_selected_image(_event=None) -> None:
+            selection = table.selection()
+            if not selection:
+                self._show_error("Open Analyzed Image", "Select a figure review row first.", parent=dialog)
+                return
+            self._open_analyzed_figure_image(workbook_path, by_id[selection[0]], parent=dialog)
+
+        buttons = ttk.Frame(frame)
+        buttons.pack(fill=tk.X, pady=(10, 0))
+        ttk.Button(
+            buttons, text="1st draft compile",
+            command=lambda: self._compile_first_figure_draft(workbook_path, parent=dialog),
+        ).pack(side=tk.LEFT, padx=(0, 8))
+        ttk.Button(buttons, text="Open Analyzed Image", command=open_selected_image).pack(side=tk.LEFT)
+        ttk.Button(
+            buttons, text="Open Figure Review in Excel",
+            command=lambda: self._open_mapping_workbook(workbook_path, dialog),
+        ).pack(side=tk.LEFT, padx=8)
+        def refresh_saved_review() -> None:
+            try:
+                refreshed = [row for row in _read_review_rows(workbook_path) if row["record_state"] == "active"]
+            except (OSError, ValueError, BadZipFile) as exc:
+                self._show_error("Refresh Figure Review", str(exc), parent=dialog)
+                return
+            selection = table.selection()
+            table.clear()
+            by_id.clear()
+            by_id.update({row["candidate_id"]: row for row in refreshed})
+            for row in refreshed:
+                table.add_row(row["candidate_id"], (
+                    Path(row["source_file"]).name, row["page"], row["review_caption"] or row["figure_label"],
+                    row["content_class"], row["candidate_statement"],
+                ))
+            if selection and selection[0] in by_id:
+                table.select(selection[0])
+            self.append_log("[GUI] Reloaded the saved figure review window; workbook unchanged.")
+        ttk.Button(buttons, text="Refresh Saved Review", command=refresh_saved_review).pack(side=tk.LEFT, padx=8)
+        ttk.Button(buttons, text="Close", command=dialog.destroy).pack(side=tk.RIGHT)
+
     def _open_mapping_workbook(self, workbook_path: Path, parent=None) -> None:
+        request_id = self._next_foreground_request()
         self.append_log(f"[GUI][EXCEL] Opening review workbook: {workbook_path.resolve()}")
         if not workbook_path.exists():
             self.append_log(f"[GUI] Review workbook missing: {workbook_path}")
-            messagebox.showerror("Open Mapping Workbook", "Mapping review workbook is missing.", parent=parent)
+            self._show_error("Open Mapping Workbook", "Mapping review workbook is missing.", parent=parent)
+            return
+        try:
+            self._watch_saved_figure_review(workbook_path)
+        except (OSError, ValueError) as exc:
+            self._show_error("Automatic Figure Review Validation", str(exc), parent=parent)
             return
         existing_state = self._activate_existing_excel_workbook(workbook_path)
-        self.append_log(f"[GUI][EXCEL] Existing workbook state: {existing_state or 'not_found'}")
+        if existing_state is not None:
+            self.append_log(f"[GUI][EXCEL] Existing workbook state: {existing_state}")
+        if existing_state == "same_path_review_init_failed":
+            return
         if existing_state == "same_path":
-            self.append_log(f"[GUI][EXCEL] Exact workbook already open and activated: {workbook_path.name}")
+            self.append_log(f"[GUI][EXCEL] Exact workbook already open: {workbook_path.name}")
             return
         if existing_state == "same_path_readonly":
             self.append_log(
@@ -5311,18 +6590,20 @@ class WorkflowGUI:
         try:
             os.startfile(str(workbook_path))
             self.append_log(f"[GUI][EXCEL] Launch requested: {workbook_path.name}")
-            self._confirm_mapping_workbook_open(workbook_path, parent=parent)
+            self._confirm_mapping_workbook_open(workbook_path, parent=parent, request_id=request_id)
         except OSError as exc:
             self.append_log(f"[GUI] Review workbook launch failed: {exc}")
-            messagebox.showerror("Open Mapping Workbook", str(exc), parent=parent)
+            self._show_error("Open Mapping Workbook", str(exc), parent=parent)
 
-    def _confirm_mapping_workbook_open(self, workbook_path: Path, parent=None, attempt: int = 0) -> None:
+    def _confirm_mapping_workbook_open(
+        self, workbook_path: Path, parent=None, attempt: int = 0, request_id: Optional[int] = None
+    ) -> None:
         """Confirm that Excel exposes the exact writable review workbook."""
+        if request_id is not None and request_id != self._foreground_request_id:
+            return
         state = self._activate_existing_excel_workbook(workbook_path)
-        self.append_log(
-            f"[GUI][EXCEL] Attach check {attempt + 1}/20: path={workbook_path.resolve()} "
-            f"state={state or 'not_found'}"
-        )
+        if state == "same_path_review_init_failed":
+            return
         if state == "same_path":
             self.append_log(f"[GUI][EXCEL] Writable exact workbook confirmed: {workbook_path.name}")
             return
@@ -5343,6 +6624,7 @@ class WorkflowGUI:
                 workbook_path,
                 parent,
                 attempt + 1,
+                request_id,
             )
             return
         if state == "same_path_readonly":
@@ -5461,6 +6743,8 @@ class WorkflowGUI:
 
     def _activate_existing_excel_workbook(self, workbook_path: Path) -> Optional[str]:
         """Return the state of an open workbook without launching a duplicate Excel window."""
+        from mapping_review_sync import excel_review_dropdown_script
+
         script = """Option Explicit
 On Error Resume Next
 Dim target, targetName, excel, book, candidate, fso, duplicateName
@@ -5473,7 +6757,17 @@ Err.Clear
 For Each candidate In excel.Workbooks
         If LCase(CStr(candidate.FullName)) = target Then
             If CBool(candidate.ReadOnly) Then WScript.Quit 7
+            If Not RestoreReviewDropdowns(candidate) Then
+                WScript.StdErr.WriteLine "Review dropdown initialization failed: " & Err.Description
+                WScript.Quit 8
+            End If
+            If Not RestoreReviewColorReferences(candidate) Then
+                If ReviewColorError = "" Then ReviewColorError = Err.Description
+                WScript.StdErr.WriteLine "Review color reference initialization failed: " & ReviewColorError
+                WScript.Quit 8
+            End If
             candidate.Activate
+            WScript.Echo CStr(candidate.Windows(1).Hwnd)
             WScript.Quit 0
     End If
     If LCase(CStr(candidate.Name)) = targetName Then duplicateName = True
@@ -5481,12 +6775,13 @@ Next
 If duplicateName Then WScript.Quit 6
 WScript.Quit 2
 """
+        script += excel_review_dropdown_script()
         script_path = None
         try:
             with tempfile.NamedTemporaryFile(mode="w", suffix=".vbs", delete=False, encoding="utf-8") as handle:
                 handle.write(script)
                 script_path = Path(handle.name)
-            result = subprocess.run(
+            result = run_background(
                 ["cscript.exe", "//NoLogo", str(script_path), str(workbook_path.resolve())],
                 cwd=str(REPO_ROOT),
                 capture_output=True,
@@ -5503,9 +6798,20 @@ WScript.Quit 2
                 except OSError:
                     pass
         if result.returncode == 0:
+            try:
+                hwnd = int(result.stdout.strip())
+                if hwnd < 0:
+                    hwnd += 1 << 32
+                if not foreground_window(hwnd):
+                    self.append_log("[WARN][FOREGROUND] Windows denied Excel activation; select Excel in the taskbar.")
+            except (OSError, ValueError) as exc:
+                self.append_log(f"[WARN][FOREGROUND] Could not activate the exact Excel window: {exc}")
             return "same_path"
         if result.returncode == 7:
             return "same_path_readonly"
+        if result.returncode == 8:
+            self.append_log("[ERROR][EXCEL] " + result.stderr.strip())
+            return "same_path_review_init_failed"
         if result.returncode == 6:
             return "same_name_other_path"
         return None
@@ -5543,7 +6849,7 @@ WScript.Quit 0
             with tempfile.NamedTemporaryFile(mode="w", suffix=".vbs", delete=False, encoding="utf-8") as handle:
                 handle.write(script)
                 script_path = Path(handle.name)
-            result = subprocess.run(
+            result = run_background(
                 ["cscript.exe", "//NoLogo", str(script_path), str(workbook_path.resolve())],
                 cwd=str(REPO_ROOT),
                 capture_output=True,
@@ -5616,7 +6922,7 @@ WScript.Quit 0
             with tempfile.NamedTemporaryFile(mode="w", suffix=".vbs", delete=False, encoding="utf-8") as handle:
                 handle.write(script)
                 script_path = Path(handle.name)
-            result = subprocess.run(
+            result = run_background(
                 ["cscript.exe", "//NoLogo", str(script_path), str(workbook_path.resolve())],
                 cwd=str(REPO_ROOT),
                 capture_output=True,
@@ -5657,8 +6963,50 @@ WScript.Quit 0
             raise RuntimeError(f"Excel has another workbook named {workbook_path.name} open from a different folder.")
         if workbook_state == "save_failed":
             raise RuntimeError(f"Save and close {workbook_path.name} in Excel before continuing.")
+        if mapping_review_pair_is_synced(workbook_path, csv_path):
+            self.append_log(
+                f"[GUI][EXCEL] XLSX/CSV cross-check passed; already synchronized: {workbook_path.name}"
+            )
+            return
         count = sync_mapping_workbook_to_csv(workbook_path, csv_path)
+        if not mapping_review_pair_is_synced(workbook_path, csv_path):
+            raise RuntimeError("Architecture Map XLSX-to-CSV synchronization did not converge.")
         self.append_log(f"[GUI][EXCEL] XLSX->CSV sync complete: rows={count} workbook={workbook_path.name}")
+        self.append_log(f"[GUI][EXCEL] XLSX/CSV cross-check passed after sync: {workbook_path.name}")
+
+    def _freeze_stage2b_from_gui(self, *, parent=None, before_launch=None, on_preflight_error=None) -> None:
+        parent = self.root if parent is None else parent
+        if self.is_running:
+            messagebox.showwarning("Busy", "Another command is already running.", parent=parent)
+            return
+        mapping_preview = REPO_ROOT / "artifacts/stage1_specs/architecture_mapping_preview.csv"
+        try:
+            self._sync_mapping_workbook_to_csv(mapping_preview.with_suffix(".xlsx"), mapping_preview)
+            project_context = json.loads(PROJECT_CONTEXT_PATH.read_text(encoding="utf-8"))
+            validate_pre_freeze_coverage(
+                REPO_ROOT,
+                project_id=str(project_context.get("project_name") or REPO_ROOT.name),
+            )
+        except Exception as exc:
+            if on_preflight_error is not None:
+                on_preflight_error()
+            self._show_error("Stage 2B Pre-Freeze Validation Failed", str(exc), parent=parent)
+            return
+        reviewer = simpledialog.askstring("Freeze Stage 2B Snapshot", "Reviewer name or ID:", parent=parent)
+        if reviewer is None:
+            return
+        reviewer = reviewer.strip()
+        if not reviewer:
+            messagebox.showwarning("Reviewer Required", "Enter a reviewer name or ID to freeze Stage 2B.", parent=parent)
+            return
+        if before_launch is not None:
+            before_launch()
+        self._run_command_async(
+            [PYTHON_EXE, str(SCRIPTS_DIR / "freeze_stage2b_snapshot.py"), "--reviewer", reviewer],
+            "Freeze Stage 2B approved mapping snapshot",
+            stage="s2b",
+            on_success=self._after_snapshot_freeze,
+        )
 
     def _show_architecture_profile_approval_dialog(self) -> None:
         approval_request = REPO_ROOT / "artifacts/stage1_specs/architecture_profile_approval_request.md"
@@ -5676,8 +7024,7 @@ WScript.Quit 0
         if block_reference_workbook is not None:
             self._open_mapping_workbook(block_reference_workbook)
         if self.architecture_approval_dialog is not None and self.architecture_approval_dialog.winfo_exists():
-            self.architecture_approval_dialog.lift()
-            self.architecture_approval_dialog.focus_force()
+            self._foreground_gui_window(self.architecture_approval_dialog)
             return
 
         try:
@@ -5700,11 +7047,21 @@ WScript.Quit 0
         dialog = tk.Toplevel(self.root)
         dialog.title("Architecture Profile Approval Required")
         dialog.transient(self.root)
-        dialog.resizable(False, False)
+        dialog.resizable(True, True)
         self.architecture_approval_dialog = dialog
 
-        frame = ttk.Frame(dialog, padding=16)
-        frame.pack(fill=tk.BOTH, expand=True)
+        viewport = ttk.Frame(dialog)
+        viewport.pack(fill=tk.BOTH, expand=True)
+        viewport.rowconfigure(0, weight=1)
+        viewport.columnconfigure(0, weight=1)
+        canvas = tk.Canvas(viewport, highlightthickness=0)
+        canvas.grid(row=0, column=0, sticky="nsew")
+        scrollbar = ttk.Scrollbar(viewport, orient=tk.VERTICAL, command=canvas.yview)
+        scrollbar.grid(row=0, column=1, sticky="ns")
+        canvas.configure(yscrollcommand=scrollbar.set)
+        frame = ttk.Frame(canvas, padding=16)
+        content = canvas.create_window((0, 0), window=frame, anchor="nw")
+        frame.bind("<Configure>", lambda _event: canvas.configure(scrollregion=canvas.bbox("all")))
         ttk.Label(
             frame,
             text="Stage 2 completed. User approval is required before Stage 2A requirement mapping.",
@@ -5742,9 +7099,25 @@ WScript.Quit 0
                 "- Complete the allocation fields in the workbook. Do not invent a new block here.\n\n"
                 "Color guide: red fields are incomplete or invalid; green means the row is explicitly reviewed and currently valid. "
                 "After editing, save and close Excel, then select Enable Gate from Workbook.\n\n"
-                "Descriptive Content Review: review the exact supplementary passage and provenance; explicitly choose approved or rejected, "
-                "set mapped_block and domain, and enter review_rationale. Pending is not approval. "
-                "This is part of this architecture-profile approval, not the IPOS blocker workbook or user clarified.\n\n"
+                "Descriptive Content Review: A = pending/approved/rejected. Every approved source row needs C = source domain "
+                "(digital, analog, mixed_signal or system). A is the only source approval control; "
+                "D is a visible optional comment, not a second approval. "
+                "Choose block_local/shared in Z: block_local needs an owner in B; shared may retain "
+                "its approved source owner. Reuse permissions never transfer ownership. "
+                "Destination approval does not approve the source row.\n\n"
+                "Shared Evidence Destinations: C = document levels (SRS/DRS/ARS/IPOS); "
+                "D = independent IPOS blocks from the current catalogue. Multiple choices: commas or spaces; "
+                "use exact block names. Save/close Excel, then Enable Gate from Workbook adds fields and prepares proposals. "
+                "Review pending rows; changed scope needs renewed review. Approved named context can be reused "
+                "without a separate local passage; functional claims need approved same-block evidence "
+                "or an explicit source-bound actor/action, not a copied local paragraph. "
+                "Mode/configuration context keeps the complete excerpt, settings and limits together. "
+                "SRS roles: purpose = 3.1, functions = 3.2, organization = 3.3, context = 3.4, "
+                "operating_concept = 3.5. Supported semantic destinations are separate pending proposals; "
+                "approval does not resolve an unsupported interpretation. "
+                "N is computed from evidence checks, not an approval control. No JSON or offsets to edit.\n\n"
+                "Catalogue-listed draft-only blocks are staged for validation, not automatically approved. "
+                "The reviewer prompt lists additions accepted by this gate; existing block definitions are preserved.\n\n"
                 "Supplementary source approval means the requirement entered the integrated corpus. "
                 "This architecture review separately approves its block ownership and classification."
             ),
@@ -5793,7 +7166,7 @@ WScript.Quit 0
                 self._sync_mapping_workbook_to_csv(mapping_workbook, mapping_preview)
             except Exception as exc:
                 self._open_mapping_workbook(mapping_workbook, dialog)
-                messagebox.showerror("Stage 2A Synchronization Required", str(exc), parent=dialog)
+                self._show_error("Stage 2A Synchronization Required", str(exc), parent=dialog)
                 return
             try:
                 current_profile = json.loads(approved_profile.read_text(encoding="utf-8"))
@@ -5815,39 +7188,15 @@ WScript.Quit 0
             self.append_chat("GUI: Stage 2A started; Architecture Profile Approval remains open for Stage 2B snapshot freezing.")
             findings = validate_approval_evidence(approved_profile, profile_draft, mapping_preview)
             if findings:
-                messagebox.showerror("Stage 2A Approval Required", "\n".join(findings), parent=dialog)
+                self._show_error("Stage 2A Approval Required", "\n".join(findings), parent=dialog)
                 return
             self.run_stage_cli("2a")
 
         def freeze_stage2b_snapshot() -> None:
-            if self.is_running:
-                messagebox.showwarning("Busy", "Another command is already running.", parent=dialog)
-                return
-            try:
-                self._sync_mapping_workbook_to_csv(mapping_workbook, mapping_preview)
-                project_context = json.loads(PROJECT_CONTEXT_PATH.read_text(encoding="utf-8"))
-                validate_pre_freeze_coverage(
-                    REPO_ROOT,
-                    project_id=str(project_context.get("project_name") or REPO_ROOT.name),
-                )
-            except Exception as exc:
-                self._open_mapping_workbook(mapping_workbook, dialog)
-                messagebox.showerror("Stage 2B Pre-Freeze Validation Failed", str(exc), parent=dialog)
-                return
-            reviewer = simpledialog.askstring("Freeze Stage 2B Snapshot", "Reviewer name or ID:", parent=dialog)
-            if not reviewer:
-                return
-            command = [
-                PYTHON_EXE,
-                str(SCRIPTS_DIR / "freeze_stage2b_snapshot.py"),
-                "--reviewer",
-                reviewer.strip(),
-            ]
-            close_dialog()
-            self._run_command_async(
-                command,
-                "Freeze Stage 2B approved mapping snapshot",
-                on_success=self._after_snapshot_freeze,
+            self._freeze_stage2b_from_gui(
+                parent=dialog,
+                before_launch=close_dialog,
+                on_preflight_error=lambda: self._open_mapping_workbook(mapping_workbook, dialog),
             )
 
         def approve_all_mapping_rows() -> None:
@@ -5858,26 +7207,122 @@ WScript.Quit 0
                 parent=dialog,
             )
 
+        def log_gate(message: str) -> None:
+            self._append_log_ui("[GATE] " + message)
+
+        def log_gate_failure(stage: str, exc: Exception) -> None:
+            source = "source unavailable"
+            trace = exc.__traceback__
+            while trace is not None:
+                code = trace.tb_frame.f_code
+                if code.co_filename.endswith(("workflow_gui.py", "mapping_review_sync.py")):
+                    source = f"{code.co_filename}:{trace.tb_lineno} ({code.co_name})"
+                trace = trace.tb_next
+            log_gate(f"Current status: FAILED during {stage}: {exc}; source: {source}")
+
+        def log_mapping_findings(findings: list[str]) -> None:
+            from openpyxl.utils import get_column_letter
+
+            workbook = load_workbook(mapping_workbook, data_only=True, read_only=True)
+            try:
+                worksheet = workbook["Architecture Mapping Review"]
+                rows = worksheet.iter_rows(values_only=True)
+                headers = [str(value or "").strip() for value in next(rows)]
+                id_column = headers.index("requirement_id")
+                row_numbers = {}
+                decisions = {}
+                for row_number, values in enumerate(rows, start=2):
+                    requirement_id = str(values[id_column] or "").strip()
+                    if requirement_id:
+                        row_numbers[requirement_id] = row_number
+                        decisions[requirement_id] = dict(zip(headers, values))
+            finally:
+                workbook.close()
+            fields = (
+                "candidate_block", "approved_classification", "allocation_class", "owning_target",
+                "allocation_rationale", "lineage_mode", "review_decision", "approved_block",
+            )
+            logged_cells = set()
+            for finding in findings:
+                if finding.startswith("missing required column(s):"):
+                    log_gate("INCOMPLETE EXCEL COLUMN: Architecture Mapping Review; " + finding)
+                    continue
+                label, separator, detail = finding.partition(": ")
+                field = next((name for name in fields if name in detail), None)
+                row_number = row_numbers.get(label)
+                if not separator or field not in headers or row_number is None:
+                    log_gate("INCOMPLETE EXCEL REVIEW: Architecture Mapping Review; " + finding)
+                    continue
+                address = f"{get_column_letter(headers.index(field) + 1)}{row_number}"
+                cell_key = (label, field)
+                if cell_key in logged_cells:
+                    continue
+                logged_cells.add(cell_key)
+                if field == "review_decision":
+                    decision = str(decisions[label].get(field) or "").strip()
+                    if decision.casefold() not in {"approved", "reassigned"}:
+                        prefix = "PENDING" if decision.casefold() in {"pending", "pending_review"} else "NOT APPROVED"
+                        log_gate(
+                            f"{prefix} EXCEL CELL: Architecture Mapping Review!{address} "
+                            f"(review_decision={decision or '<blank>'}); {label} blocks approval."
+                        )
+                        continue
+                log_gate(
+                    f"INCOMPLETE EXCEL CELL: Architecture Mapping Review!{address} "
+                    f"({field}); {finding}"
+                )
+
         def approve_reviewed_mapping_csv() -> None:
+            log_gate("Current status: CHECKING.")
             if not mapping_preview.exists() or not mapping_workbook.exists():
-                messagebox.showerror("Enable Stage 2A Gate", "Mapping review CSV or workbook is missing.", parent=dialog)
+                log_gate("Current status: MISSING_INPUT; mapping review CSV or workbook is missing.")
+                self._show_error("Enable Stage 2A Gate", "Mapping review CSV or workbook is missing.", parent=dialog)
                 return
-            reviewer = simpledialog.askstring("Enable Stage 2A Gate", "Reviewer name or ID:", parent=dialog)
+            if self.is_running:
+                log_gate("Current status: BUSY; another workflow command is running.")
+                messagebox.showwarning("Busy", "Another command is already running.", parent=dialog)
+                return
+            try:
+                self._sync_mapping_workbook_to_csv(mapping_workbook, mapping_preview)
+                ready = prepare_shared_review()
+            except Exception as exc:
+                log_gate_failure("preparation", exc)
+                return
+            if not ready:
+                log_gate("Enable Gate stopped before approval; see the status above.")
+                return
+            try:
+                current_profile = json.loads(approved_profile.read_text(encoding="utf-8"))
+                draft = json.loads(profile_draft.read_text(encoding="utf-8"))
+                profile = architecture_review_profile(draft, current_profile, workbook_path=mapping_workbook)
+            except (OSError, ValueError) as exc:
+                self._show_error("Enable Stage 2A Gate", str(exc), parent=dialog)
+                return
+            additions = sorted(set(profile["block_defs"]) - set(current_profile.get("block_defs", {})))
+            prompt = "Reviewer name or ID:"
+            if additions:
+                prompt = ("This approval also accepts the draft block definitions for: "
+                          + ", ".join(additions) + ".\nReview their functions and I/O in the draft first.\n\n" + prompt)
+            reviewer = simpledialog.askstring("Enable Stage 2A Gate", prompt, parent=dialog)
             if not reviewer:
+                log_gate("Current status: REVIEWER_CANCELLED; no approval was created.")
                 return
             try:
                 self._sync_mapping_workbook_to_csv(mapping_workbook, mapping_preview)
                 csv_findings = self._validate_mapping_preview_csv(mapping_preview)
                 if csv_findings:
-                    messagebox.showerror(
+                    log_gate(
+                        f"Current status: MAPPING_VALIDATION_FAILED; "
+                        f"{len(csv_findings)} issue(s); no approval was created."
+                    )
+                    log_mapping_findings(csv_findings)
+                    self._show_error(
                         "Enable Stage 2A Gate",
                         "Fix the mapping preview CSV before enabling Stage 2A:\n\n" + "\n".join(csv_findings[:12]),
                         parent=dialog,
                     )
                     return
                 digest = hashlib.sha256(mapping_preview.read_bytes()).hexdigest()
-                profile = json.loads(approved_profile.read_text(encoding="utf-8"))
-                draft = json.loads(profile_draft.read_text(encoding="utf-8"))
                 descriptive_context = reviewed_descriptive_context(mapping_workbook, draft, profile)
                 if descriptive_context is not None:
                     if any(record.get("required_for_review") and record.get("review_decision") == "pending"
@@ -5896,19 +7341,108 @@ WScript.Quit 0
                 if "ambiguity_dispositions" not in profile and isinstance(draft, dict):
                     profile["ambiguity_dispositions"] = draft.get("ambiguity_dispositions", [])
                 approved_profile.write_text(json.dumps(profile, indent=2) + "\n", encoding="utf-8")
+                log_gate("Current status: APPROVED; reviewed mapping workbook imported.")
+                log_gate(
+                    f"ENABLE GATE: OK; reviewer={reviewer.strip()}; "
+                    f"mapping={mapping_workbook.name}; profile={approved_profile.name}."
+                )
                 self.append_chat("GUI: Stage 2A approval gate enabled from reviewed mapping workbook.")
                 messagebox.showinfo("Enable Stage 2A Gate", "Reviewed mapping workbook imported and CSV hash recorded in the approved profile.", parent=dialog)
                 self._on_work_area_select_path(approved_profile)
             except Exception as exc:
-                messagebox.showerror("Enable Stage 2A Gate", str(exc), parent=dialog)
+                log_gate("Current status: FAILED during approval: " + str(exc))
+                self._show_error("Enable Stage 2A Gate", str(exc), parent=dialog)
 
-        buttons = ttk.Frame(frame)
+        def prepare_shared_review() -> bool:
+            from mapping_review_sync import prepare_shared_destinations
+            from zipfile import BadZipFile
+
+            try:
+                draft = json.loads(profile_draft.read_text(encoding="utf-8"))
+                profile = json.loads(approved_profile.read_text(encoding="utf-8"))
+                from validate_stage2_profile import _draft_review_sha256
+
+                package = draft.get("review_package", {})
+                recorded_hash = str(package.get("draft_profile_sha256") or "") if isinstance(package, dict) else ""
+                if not recorded_hash or recorded_hash != _draft_review_sha256(draft):
+                    raise ValueError(
+                        "The review-package baseline is missing or stale. Regenerate the Stage 2 review package "
+                        "before enabling the gate; no approval was created."
+                    )
+                backup = (REPO_ROOT / "artifacts/validation" /
+                          ("shared_destination_review_" + datetime.now().strftime("%Y%m%d_%H%M%S_%f")) /
+                          mapping_workbook.name)
+                result = prepare_shared_destinations(mapping_workbook, draft, profile, backup_path=backup)
+                for pending_cell in result["pending_review_cells"]:
+                    decision = pending_cell["decision"] or "<blank>"
+                    prefix = (
+                        "PENDING EXCEL CELL"
+                        if decision.casefold() in {"pending", "pending_review"}
+                        else "INCOMPLETE EXCEL CELL"
+                    )
+                    details = (
+                        f"record={pending_cell['record_id']}; use={pending_cell['use_id']}; "
+                        f"document={pending_cell['document']}; block={pending_cell['block'] or '<document level>'}; "
+                        f"support_status={pending_cell['support_status'] or '<missing>'}"
+                    )
+                    log_gate(
+                        f"{prefix}: Shared Evidence Destinations!{pending_cell['cell']} "
+                        f"(review_decision={decision}); {details}"
+                    )
+                for blocked_cell in result["blocked_review_cells"]:
+                    decision = blocked_cell["decision"] or "<blank>"
+                    details = (
+                        f"record={blocked_cell['record_id']}; use={blocked_cell['use_id']}; "
+                        f"document={blocked_cell['document']}; block={blocked_cell['block'] or '<document level>'}; "
+                        f"support_status={blocked_cell['support_status'] or '<missing>'}"
+                    )
+                    log_gate(
+                        f"BLOCKED EXCEL CELL: Shared Evidence Destinations!{blocked_cell['cell']} "
+                        f"(review_decision={decision}); {details}"
+                    )
+                if not result["pending"]:
+                    reviewed_descriptive_context(
+                        mapping_workbook, draft,
+                        architecture_review_profile(draft, profile, workbook_path=mapping_workbook))
+            except (OSError, ValueError, KeyError, BadZipFile) as exc:
+                log_gate_failure("preparation", exc)
+                return False
+            if result["pending"]:
+                log_gate(
+                    f"Current status: REVIEW_REQUIRED; destinations={result['destinations']}; "
+                    f"pending={result['pending']}; blocked={result['blocked']}. "
+                    "No architecture approval or snapshot was created."
+                )
+                self._open_mapping_workbook(mapping_workbook, dialog)
+                messagebox.showinfo(
+                    "Shared Destination Review Required",
+                    f'{result["pending"]} destination proposals await explicit human review.\n'
+                    f'{result["blocked"]} lack sufficient evidence or scope information.\n\n'
+                    + ("Review-catalogue entries not yet in the architecture profile: "
+                       + ", ".join(result["catalogue_profile_gaps"]) + ".\n\n"
+                       if result["catalogue_profile_gaps"] else "")
+                    + "In Shared Evidence Destinations, review the source-linked proposals and choose approved or rejected. "
+                    "You may edit C (levels) and D (IPOS blocks), separated by commas or spaces. "
+                    "Changed destinations are expanded and returned to pending review. "
+                    "Blocked proposals cannot be approved; supply the missing evidence through architecture review "
+                    "or reject that destination. Save and close Excel, then enable the gate again.\n\n"
+                    "No architecture approval or snapshot was created.",
+                    parent=dialog,
+                )
+                return False
+            log_gate(
+                f"Current status: REVIEWER_REQUIRED; destinations={result['destinations']}; "
+                "pending=0; no architecture approval or snapshot was created yet."
+            )
+            self.append_chat("GUI: Shared destination review prepared; no automatic approval or snapshot.")
+            if result["catalogue_profile_gaps"]:
+                self.append_chat("GUI: Review-catalogue/profile discrepancy (no ownership granted): "
+                                 + ", ".join(result["catalogue_profile_gaps"]))
+            return True
+
+        buttons = ttk.Frame(dialog, padding=(12, 8))
         buttons.pack(fill=tk.X)
-        ttk.Button(buttons, text="Close", command=close_dialog, width=12).pack(side=tk.RIGHT)
-        ttk.Button(buttons, text="Freeze Stage 2B Snapshot", command=freeze_stage2b_snapshot, width=23).pack(side=tk.RIGHT, padx=(0, 8))
-        ttk.Button(buttons, text="Run Stage 2A", command=run_stage2a_after_approval, width=14).pack(side=tk.RIGHT, padx=(0, 8))
-        ttk.Button(buttons, text="Review Workbook", command=approve_all_mapping_rows, width=18).pack(side=tk.LEFT)
-        tk.Button(
+        open_map_button = tk.Button(
             buttons,
             text="Open Architecture Map in Excel",
             command=open_mapping_preview_in_excel,
@@ -5918,15 +7452,14 @@ WScript.Quit 0
             activebackground="#c76f00",
             activeforeground="white",
             relief=tk.RAISED,
-        ).pack(side=tk.LEFT, padx=(8, 0))
-        ttk.Button(
+        )
+        block_list_button = ttk.Button(
             buttons,
             text="Open Block List in Excel",
             command=open_block_reference_in_excel,
             width=24,
-        ).pack(side=tk.LEFT, padx=(8, 0))
-        ttk.Button(buttons, text="View Mapping CSV", command=open_mapping_preview, width=18).pack(side=tk.LEFT, padx=(8, 0))
-        tk.Button(
+        )
+        enable_gate_button = tk.Button(
             buttons,
             text="Enable Gate from Workbook",
             command=approve_reviewed_mapping_csv,
@@ -5936,8 +7469,72 @@ WScript.Quit 0
             activebackground="#1b5e20",
             activeforeground="white",
             relief=tk.RAISED,
-        ).pack(side=tk.LEFT)
-        ttk.Button(buttons, text="Open Draft", command=open_draft, width=12).pack(side=tk.LEFT, padx=(8, 0))
+        )
+        actions = (
+            open_map_button, block_list_button,
+            ttk.Button(buttons, text="Review Workbook", command=approve_all_mapping_rows),
+            enable_gate_button,
+            ttk.Button(buttons, text="Run Stage 2A", command=run_stage2a_after_approval),
+            ttk.Button(buttons, text="Freeze Stage 2B Snapshot", command=freeze_stage2b_snapshot),
+            ttk.Button(buttons, text="View Mapping CSV", command=open_mapping_preview),
+            ttk.Button(buttons, text="Open Draft", command=open_draft),
+            ttk.Button(buttons, text="Close", command=close_dialog),
+        )
+        for button in actions:
+            button.configure(width=0)
+
+        def reflow_content(event) -> None:
+            canvas.itemconfigure(content, width=event.width)
+            for container in (frame, review_help, choices_help):
+                for label in container.winfo_children():
+                    if "wraplength" in label.keys():
+                        label.configure(wraplength=max(120, event.width - 56))
+
+        def reflow_actions(event) -> None:
+            columns = max(1, min(3, event.width // 200))
+            for column in range(3):
+                buttons.columnconfigure(column, weight=1 if column < columns else 0)
+            for index, button in enumerate(actions):
+                button.grid(row=index // columns, column=index % columns, sticky="ew", padx=4, pady=4)
+
+        current_work_area = None
+
+        def fit_changed_monitor(event) -> None:
+            nonlocal current_work_area
+            if event.widget is not dialog or not dialog.winfo_ismapped():
+                return
+            x, y = dialog.winfo_rootx(), dialog.winfo_rooty()
+            width, height = dialog.winfo_width(), dialog.winfo_height()
+            if width <= 1 or height <= 1:
+                return
+            area = self._monitor_work_area(x + width // 2, y + height // 2)
+            if current_work_area is None:
+                current_work_area = area
+                return
+            if area == current_work_area:
+                return
+            current_work_area = area
+            left, top, right, bottom = area
+            frame_x, frame_y = dialog.winfo_x(), dialog.winfo_y()
+            border = max(0, x - frame_x)
+            title_bar = max(0, y - frame_y)
+            available_width = min(max(1, round((right - left) * 0.94)), max(1, right - left - 2 * border))
+            available_height = min(max(1, round((bottom - top) * 0.90)), max(1, bottom - top - title_bar - border))
+            scale = getattr(self, "layout_scale", 1.0)
+            minimum_width = min(round(420 * scale), available_width)
+            minimum_height = min(round(300 * scale), available_height)
+            width = max(minimum_width, min(width, available_width))
+            height = max(minimum_height, min(height, available_height))
+            dialog.minsize(minimum_width, minimum_height)
+            x = min(max(frame_x, left), right - width - 2 * border)
+            y = min(max(frame_y, top), bottom - height - title_bar - border)
+            dialog.geometry(f"{width}x{height}+{x}+{y}")
+
+        canvas.bind("<Configure>", reflow_content)
+        buttons.bind("<Configure>", reflow_actions)
+        dialog.bind("<MouseWheel>", lambda event: canvas.yview_scroll(-1 if event.delta > 0 else 1, "units"))
+        self._set_responsive_geometry(dialog, 960, 800, 420, 300)
+        dialog.bind("<Configure>", fit_changed_monitor, add="+")
         dialog.protocol("WM_DELETE_WINDOW", close_dialog)
 
     def _validate_mapping_preview_csv(self, path: Path) -> list[str]:
@@ -5980,6 +7577,11 @@ WScript.Quit 0
                 candidate_block = (row.get("candidate_block") or "").strip()
                 generated_preview = (row.get("generated_block_paragraph_preview") or "").strip().lower()
                 approved_classification = (row.get("approved_classification") or "").strip().lower()
+                top_digital_without_block = (
+                    allocation_class == "top_digital_architecture"
+                    and owning_target == "drs"
+                    and approved_classification == "digital"
+                )
                 label = req_id or f"row {index}"
                 unresolved = (
                     candidate_block.lower() == "unresolved source paragraph"
@@ -6008,7 +7610,7 @@ WScript.Quit 0
                     findings.append(f"{label}: review_decision={decision} blocks approval")
                 elif decision == "reassigned" and not approved_block:
                     findings.append(f"{label}: reassigned rows require approved_block")
-                elif decision == "approved" and not approved_block:
+                elif decision == "approved" and not approved_block and not top_digital_without_block:
                     findings.append(f"{label}: approved rows require approved_block")
                 elif approved_block.casefold() in {"system", "digital", "analog"} and approved_block.casefold() != approved_classification:
                     findings.append(
@@ -6019,8 +7621,7 @@ WScript.Quit 0
 
     def run_stage6_compare(self) -> None:
         if self.stage6_dialog is not None and self.stage6_dialog.winfo_exists():
-            self.stage6_dialog.lift()
-            self.stage6_dialog.focus_force()
+            self._foreground_gui_window(self.stage6_dialog)
             return
 
         dialog = tk.Toplevel(self.root)
@@ -6101,7 +7702,7 @@ WScript.Quit 0
             base_root = self.workspace_root / base_project
             cli_path = base_root / "scripts" / "workflow_cli.py"
             if not cli_path.exists():
-                messagebox.showerror(
+                self._show_error(
                     "Architecture Comparison",
                     f"Missing workflow CLI for base project: {cli_path}",
                     parent=dialog,
@@ -6234,7 +7835,7 @@ WScript.Quit 0
             if on_ready is not None:
                 on_ready()
 
-        self._refresh_traceability_after_generation(refresh_views, snapshot_id=snapshot_id)
+        self._refresh_traceability_after_generation(refresh_views, snapshot_id=snapshot_id, completed_stages=("2b",))
 
     def _build_sysml_architecture_tab(self) -> None:
         controls = ttk.Frame(self.sysml_architecture_tab)
@@ -6284,7 +7885,7 @@ WScript.Quit 0
         self.sysml_horizontal_pane = ttk.Panedwindow(vertical_pane, orient=tk.HORIZONTAL)
         pane = self.sysml_horizontal_pane
         tree_frame = ttk.LabelFrame(pane, text="SysML Source Files", padding=4)
-        text_frame = ttk.LabelFrame(pane, text="Selected Source", padding=4)
+        text_frame = ttk.LabelFrame(pane, text="Selected Source (readable spacing; file unchanged)", padding=4)
         pane.add(tree_frame, weight=1)
         pane.add(text_frame, weight=3)
         vertical_pane.add(graph_frame, weight=2)
@@ -6335,7 +7936,7 @@ WScript.Quit 0
         self.sysml_file_choice.pack(side=tk.LEFT, padx=(4, 8), fill=tk.X, expand=True)
         self.sysml_file_choice.bind("<<ComboboxSelected>>", self._on_sysml_file_choice)
         ttk.Label(source_controls, textvariable=self.sysml_file_var, anchor="w").pack(side=tk.LEFT, fill=tk.X, expand=True)
-        self.sysml_source_zoom_var = tk.StringVar(value="Source: 100%")
+        self._ensure_sysml_source_zoom()
         ttk.Label(source_controls, textvariable=self.sysml_source_zoom_var).pack(side=tk.RIGHT, padx=(8, 0))
         source_reset_btn = ttk.Button(source_controls, text="Reset", command=self._reset_sysml_source_zoom, width=7)
         source_reset_btn.pack(side=tk.RIGHT, padx=(6, 0))
@@ -6348,8 +7949,7 @@ WScript.Quit 0
         self._bind_button_help(source_zoom_in_btn, "Zoom in selected SysML source text.")
         text_area = ttk.Frame(text_frame)
         text_area.pack(fill=tk.BOTH, expand=True)
-        self.sysml_source_font = tkfont.Font(self.root, family="Consolas", size=10)
-        self.sysml_viewer = tk.Text(text_area, wrap=tk.NONE, font=self.sysml_source_font)
+        self.sysml_viewer = tk.Text(text_area, wrap=tk.WORD, font=self.sysml_source_font)
         self.sysml_viewer.tag_configure("find_hit", background="#fff2a8")
         self.sysml_viewer.tag_configure("find_current", background="#ffbf47")
         text_scroll_y = ttk.Scrollbar(text_area, orient=tk.VERTICAL, command=self.sysml_viewer.yview)
@@ -6366,6 +7966,12 @@ WScript.Quit 0
         text_area.grid_columnconfigure(0, weight=1)
         self.sysml_viewer.bind("<Control-MouseWheel>", self._zoom_sysml_source_wheel, add="+")
         self._refresh_sysml_architecture()
+
+    def _ensure_sysml_source_zoom(self) -> None:
+        if not hasattr(self, "sysml_source_font"):
+            self.sysml_source_zoom = 1.0
+            self.sysml_source_font = tkfont.Font(self.root, family="Consolas", size=10)
+            self.sysml_source_zoom_var = tk.StringVar(master=self.root, value="Source: 100%")
 
     def _zoom_sysml_source(self, factor: float) -> str:
         new_zoom = min(2.5, max(0.6, self.sysml_source_zoom * factor))
@@ -6405,8 +8011,7 @@ WScript.Quit 0
         existing = getattr(self, "sysml_hierarchy_window", None)
         if existing is not None and existing.winfo_exists():
             existing.deiconify()
-            existing.lift()
-            existing.focus_force()
+            self._foreground_gui_window(existing)
             self._draw_sysml_hierarchy_window()
             self._refresh_sysml_relation_tabs()
             return
@@ -6480,7 +8085,7 @@ WScript.Quit 0
         canvas.bind("<Control-MouseWheel>", self._zoom_sysml_hierarchy_wheel, add="+")
         self.sysml_hierarchy_window_canvas = canvas
         canvas.bind("<Configure>", lambda _event: self._draw_sysml_hierarchy_window(), add="+")
-        details_frame = ttk.LabelFrame(content_pane, text="Selected Block Port Map and Full SysML Source", padding=6)
+        details_frame = ttk.LabelFrame(content_pane, text="Selected Block Ports and Source (readable spacing; file unchanged)", padding=6)
         content_pane.add(details_frame, weight=3)
         details_pane = ttk.Panedwindow(details_frame, orient=tk.HORIZONTAL)
         self.sysml_hierarchy_details_pane = details_pane
@@ -6506,18 +8111,34 @@ WScript.Quit 0
         self.sysml_hierarchy_port_canvas.bind("<Control-MouseWheel>", self._zoom_sysml_port_wheel, add="+")
         text_frame = ttk.Frame(details_pane)
         details_pane.add(text_frame, weight=1)
-        text_frame.grid_rowconfigure(0, weight=1)
+        text_frame.grid_rowconfigure(1, weight=1)
         text_frame.grid_columnconfigure(0, weight=1)
-        self.sysml_hierarchy_details = tk.Text(text_frame, height=8, wrap=tk.NONE, state=tk.DISABLED)
+        self._ensure_sysml_source_zoom()
+        text_controls = ttk.Frame(text_frame)
+        text_controls.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 4))
+        ttk.Label(text_controls, textvariable=self.sysml_source_zoom_var).pack(side=tk.LEFT)
+        text_reset_btn = ttk.Button(text_controls, text="Reset", command=self._reset_sysml_source_zoom, width=7)
+        text_reset_btn.pack(side=tk.RIGHT, padx=(6, 0))
+        text_zoom_out_btn = ttk.Button(text_controls, text="-", command=lambda: self._zoom_sysml_source(1 / 1.15), width=3)
+        text_zoom_out_btn.pack(side=tk.RIGHT)
+        text_zoom_in_btn = ttk.Button(text_controls, text="+", command=lambda: self._zoom_sysml_source(1.15), width=3)
+        text_zoom_in_btn.pack(side=tk.RIGHT, padx=(6, 0))
+        self._bind_button_help(text_reset_btn, "Reset SysML source text size in both source panes.")
+        self._bind_button_help(text_zoom_out_btn, "Zoom out SysML source text. Ctrl+mouse wheel also adjusts text size.")
+        self._bind_button_help(text_zoom_in_btn, "Zoom in SysML source text. Ctrl+mouse wheel also adjusts text size.")
+        self.sysml_hierarchy_details = tk.Text(
+            text_frame, height=8, wrap=tk.WORD, state=tk.DISABLED, font=self.sysml_source_font,
+        )
         self.sysml_hierarchy_details.tag_configure("find_hit", background="#fff2a8")
         self.sysml_hierarchy_details.tag_configure("find_current", background="#ffbf47")
         details_scroll = ttk.Scrollbar(text_frame, orient=tk.VERTICAL, command=self.sysml_hierarchy_details.yview)
         details_horizontal = ttk.Scrollbar(text_frame, orient=tk.HORIZONTAL, command=self.sysml_hierarchy_details.xview)
         self.sysml_hierarchy_details.configure(yscrollcommand=details_scroll.set, xscrollcommand=details_horizontal.set)
-        self.sysml_hierarchy_details.grid(row=0, column=0, sticky="nsew")
-        details_scroll.grid(row=0, column=1, sticky="ns")
-        details_horizontal.grid(row=1, column=0, sticky="ew")
+        self.sysml_hierarchy_details.grid(row=1, column=0, sticky="nsew")
+        details_scroll.grid(row=1, column=1, sticky="ns")
+        details_horizontal.grid(row=2, column=0, sticky="ew")
         self._bind_copy_support(self.sysml_hierarchy_details)
+        self.sysml_hierarchy_details.bind("<Control-MouseWheel>", self._zoom_sysml_source_wheel, add="+")
         self.sysml_hierarchy_details.bind(
             "<Control-f>",
             lambda _event: self._open_sysml_find(self.sysml_hierarchy_details),
@@ -6665,8 +8286,7 @@ WScript.Quit 0
         if existing is not None and existing.winfo_exists():
             self.sysml_find_target = target
             existing.deiconify()
-            existing.lift()
-            existing.focus_force()
+            self._foreground_gui_window(existing)
             self.sysml_find_entry.selection_range(0, tk.END)
             return "break"
 
@@ -6917,7 +8537,7 @@ WScript.Quit 0
             status = "No approved SysML architecture available."
         self.sysml_connections_status_var.set(status)
         window.deiconify()
-        window.lift()
+        self._foreground_gui_window(window)
 
     def _on_sysml_connected_block_open(self, _event=None) -> str:
         selected = self.sysml_connections_tree.selection()
@@ -7088,8 +8708,8 @@ WScript.Quit 0
         else:
             source = path.read_text(encoding="utf-8", errors="replace")
             text = f"File: {path.relative_to(REPO_ROOT).as_posix()}\n"
-            text += "Full selected SysML source:\n\n"
-            text += source
+            text += "Selected SysML source (display-only paragraph spacing; file unchanged):\n\n"
+            text += format_sysml_source_for_display(source)
         self.sysml_hierarchy_selected_path = path
         if hasattr(self, "sysml_hierarchy_source_var"):
             try:
@@ -7256,7 +8876,7 @@ WScript.Quit 0
                 self.work_tabs.select(self.sysml_architecture_tab)
                 self._select_sysml_file(block_file)
             else:
-                messagebox.showerror("SysML model missing", str(block_file))
+                self._show_error("SysML model missing", str(block_file))
 
         canvas.tag_bind("sysml_node", "<Button-1>", open_node)
         canvas.tag_bind("sysml_node", "<Double-1>", open_node)
@@ -7319,7 +8939,7 @@ WScript.Quit 0
             self.sysml_file_var.set(self._sysml_navigation_label(path, label))
             self.sysml_viewer.configure(state=tk.NORMAL)
             self.sysml_viewer.delete("1.0", tk.END)
-            self.sysml_viewer.insert("1.0", content)
+            self.sysml_viewer.insert("1.0", format_sysml_source_for_display(content))
             self.sysml_viewer.configure(state=tk.DISABLED)
 
     def _on_sysml_file_choice(self, _event=None) -> None:
@@ -7452,7 +9072,7 @@ WScript.Quit 0
         self.sysml_file_var.set(self._sysml_navigation_label(path, label))
         self.sysml_viewer.configure(state=tk.NORMAL)
         self.sysml_viewer.delete("1.0", tk.END)
-        self.sysml_viewer.insert("1.0", content)
+        self.sysml_viewer.insert("1.0", format_sysml_source_for_display(content))
         self.sysml_viewer.configure(state=tk.DISABLED)
         self._select_sysml_hierarchy_path(path)
 
@@ -7817,8 +9437,9 @@ WScript.Quit 0
                 raise OSError("Microsoft Word file association is unavailable")
             self.current_work_path = path
             self.work_file_var.set(f"Opened in Microsoft Word: {label}")
+            self._request_external_foreground(path, "word")
         except OSError as exc:
-            messagebox.showerror("Open DOCX", f"Unable to open in Microsoft Word:\n{exc}", parent=self.root)
+            self._show_error("Open DOCX", f"Unable to open in Microsoft Word:\n{exc}", parent=self.root)
 
     def _open_pdf_in_acrobat(self, path: Path) -> None:
         label = path.relative_to(REPO_ROOT).as_posix()
@@ -7840,11 +9461,12 @@ WScript.Quit 0
             executable = next((candidate for candidate in candidates if candidate and Path(candidate).is_file()), None)
             if executable is None:
                 raise OSError("Adobe Acrobat Reader (AcroRd32.exe) was not found")
-            subprocess.Popen([executable, str(path)])
+            process = subprocess.Popen([executable, "/n", str(path)])
             self.current_work_path = path
             self.work_file_var.set(f"Opened in Adobe Acrobat Reader: {label}")
+            self._request_external_foreground(path, "pdf", process_id=process.pid)
         except OSError as exc:
-            messagebox.showerror("Open PDF", f"Unable to open in Adobe Acrobat Reader:\n{exc}", parent=self.root)
+            self._show_error("Open PDF", f"Unable to open in Adobe Acrobat Reader:\n{exc}", parent=self.root)
 
     def _open_xlsx_in_excel(self, path: Path) -> None:
         label = path.relative_to(REPO_ROOT).as_posix()
@@ -7857,8 +9479,9 @@ WScript.Quit 0
                 raise OSError("Microsoft Excel file association is unavailable")
             self.current_work_path = path
             self.work_file_var.set(f"Opened in Microsoft Excel: {label}")
+            self._request_external_foreground(path, "excel")
         except OSError as exc:
-            messagebox.showerror("Open XLSX", f"Unable to open in Microsoft Excel:\n{exc}", parent=self.root)
+            self._show_error("Open XLSX", f"Unable to open in Microsoft Excel:\n{exc}", parent=self.root)
 
     def _open_pdf_in_work_viewer(self, path: Path) -> None:
         label = path.relative_to(REPO_ROOT).as_posix()
@@ -8014,6 +9637,60 @@ WScript.Quit 0
         self.work_viewer.configure(state=tk.NORMAL)
         self.work_viewer.see("1.0")
         self._refresh_work_find_results()
+
+    def _show_error(self, title: str, message: str, parent=None) -> str:
+        owner = parent if parent is not None else self.root
+        previous_grab = owner.grab_current()
+        previous_grab_status = previous_grab.grab_status() if previous_grab is not None else None
+        dialog = tk.Toplevel(owner)
+        dialog.title(title)
+        dialog.transient(owner.winfo_toplevel())
+        body = ttk.Frame(dialog, padding=16)
+        body.pack(fill=tk.BOTH, expand=True)
+        body.columnconfigure(0, weight=1)
+        body.rowconfigure(2, weight=1)
+        ttk.Label(body, text="Error", foreground="#b00020", font=("Segoe UI", 11, "bold")).grid(
+            row=0, column=0, columnspan=2, sticky="w", pady=(0, 8))
+        ttk.Label(body, text="Select text and press Ctrl+C, or use Copy All to copy the title and full message.",
+                  wraplength=400).grid(
+            row=1, column=0, columnspan=2, sticky="w", pady=(0, 8))
+        viewer = tk.Text(body, wrap=tk.WORD, width=90, height=18, font=("Consolas", 10), exportselection=False)
+        scrollbar = ttk.Scrollbar(body, orient=tk.VERTICAL, command=viewer.yview)
+        viewer.configure(yscrollcommand=scrollbar.set)
+        viewer.grid(row=2, column=0, sticky="nsew")
+        scrollbar.grid(row=2, column=1, sticky="ns")
+        viewer.insert("1.0", message)
+        viewer.configure(state=tk.DISABLED)
+        self._bind_copy_support(viewer)
+
+        def select_all(_event=None) -> str:
+            viewer.tag_add(tk.SEL, "1.0", "end-1c")
+            return "break"
+
+        def copy_all() -> None:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(f"{title}\n\n{message}")
+            self.root.update()
+
+        viewer.bind("<Control-a>", select_all)
+        buttons = ttk.Frame(body)
+        buttons.grid(row=3, column=0, columnspan=2, sticky="e", pady=(12, 0))
+        ttk.Button(buttons, text="Copy All", command=copy_all).pack(side=tk.LEFT, padx=(0, 8))
+        ttk.Button(buttons, text="Close", command=dialog.destroy).pack(side=tk.LEFT)
+        dialog.bind("<Escape>", lambda _event: dialog.destroy())
+        dialog.protocol("WM_DELETE_WINDOW", dialog.destroy)
+        self._set_responsive_geometry(dialog, 820, 480, 440, 260)
+        viewer.focus_set()
+        try:
+            dialog.grab_set()
+            dialog.wait_window()
+        finally:
+            if previous_grab is not None and previous_grab.winfo_exists():
+                if previous_grab_status == "global":
+                    previous_grab.grab_set_global()
+                else:
+                    previous_grab.grab_set()
+        return "ok"
 
     def _bind_copy_support(self, widget: tk.Text) -> None:
         widget.bind("<Control-c>", lambda _event, target=widget: self._copy_text_selection(target), add="+")
@@ -8324,7 +10001,7 @@ WScript.Quit 0
                 self.current_csv_rows = list(csv.reader(StringIO(content)))
                 self.current_csv_headers = self.current_csv_rows[0] if self.current_csv_rows else []
             except OSError as exc:
-                messagebox.showerror("ID counts", str(exc), parent=self.root)
+                self._show_error("ID counts", str(exc), parent=self.root)
                 return
 
         headers = [header.strip() for header in self.current_csv_headers]
@@ -8469,7 +10146,7 @@ WScript.Quit 0
             finally:
                 connection.close()
         except Exception as exc:
-            messagebox.showerror("Approved Snapshot", f"Could not read approved snapshots: {exc}", parent=owner)
+            self._show_error("Approved Snapshot", f"Could not read approved snapshots: {exc}", parent=owner)
             return None
         if not rows:
             messagebox.showinfo("Approved Snapshot", "No approved snapshot is available. Create an immutable approved snapshot first.", parent=owner)
@@ -8509,7 +10186,7 @@ WScript.Quit 0
                     REPO_ROOT, project_id=project_id, snapshot_id=choice_to_snapshot[selected.get()],
                 )
             except (ApprovedResolverError, OSError, ValueError) as exc:
-                messagebox.showerror("Approved Snapshot", str(exc), parent=dialog)
+                self._show_error("Approved Snapshot", str(exc), parent=dialog)
                 return
             self.workflow_snapshot_id = snapshot_id
             result.extend(["--snapshot-id", snapshot_id])
@@ -8536,7 +10213,7 @@ WScript.Quit 0
             finally:
                 connection.close()
         except Exception as exc:
-            messagebox.showerror("Hierarchy Traceability Reports", f"Could not read approved snapshots: {exc}", parent=self.root)
+            self._show_error("Hierarchy Traceability Reports", f"Could not read approved snapshots: {exc}", parent=self.root)
             return
         if not snapshot_rows:
             messagebox.showinfo("Hierarchy Traceability Reports", "No approved snapshot is available. Complete mapping approval and create an immutable approved snapshot first.", parent=self.root)

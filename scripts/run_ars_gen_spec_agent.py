@@ -24,11 +24,13 @@ from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
 import subprocess
+from process_launch import run_background
 import sys
 
 from workflow_routing import (
     apply_docx_authored_requirement_formatting,
     apply_docx_common_spec_formatting,
+    apply_shared_spec_markdown_formatting,
     GENERATED_SPEC_VERSION,
     csv_cell_text,
     normalize_authored_requirement_blocks,
@@ -36,6 +38,10 @@ from workflow_routing import (
     DESCRIPTIVE_ANALOG_TOPIC_SPECS,
     assemble_descriptive_summary,
     write_descriptive_audit,
+    shared_document_descriptive_contributions,
+    normalize_spec_list_markers,
+    write_shared_descriptive_audit,
+    validate_shared_descriptive_artifacts,
     read_retained_rows,
     source_parent_title,
     runtime_user_name,
@@ -44,7 +50,6 @@ from workflow_routing import (
     document_version_history_markdown,
 )
 from approved_snapshot_resolver import resolve_complete_authoritative_input
-from traceability_rules import is_direct_upstream_source_id
 from allocation_ledger import refresh_ledger
 from validate_downstream_coherence import (
     canonical_human_label,
@@ -65,7 +70,6 @@ REQUIRED_INPUTS = [
     "artifacts/stage2_mirco_arc/interface_catalog.csv",
     "artifacts/stage2_mirco_arc/interaction_matrix.csv",
     "artifacts/stage2_mirco_arc/architecture_crosscheck_report.md",
-    "artifacts/stage3_srs/srs_traceability_matrix.csv",
 ]
 
 DOCX_REFERENCE_TEMPLATE = "templates/MPT_IPOS_template.docx"
@@ -415,45 +419,6 @@ def _read_req_to_block(path: Path) -> Dict[str, str]:
     return mapping
 
 
-def _read_srs_upstream_map(path: Path) -> Dict[str, str]:
-    mapping: Dict[str, str] = {}
-    if not path.exists():
-        return mapping
-    with path.open("r", encoding="utf-8", newline="") as handle:
-        reader = csv.DictReader(handle)
-        for row in reader:
-            source_req_id = _csv_cell_text(row.get("source_req_id")).strip()
-            srs_req_id = _csv_cell_text(row.get("srs_req_id")).strip()
-            if source_req_id and re.fullmatch(r"SRS-REQ-\d{3}", srs_req_id):
-                mapping[source_req_id] = srs_req_id
-    return mapping
-
-
-def _require_srs_upstream_map(requirements: List[Requirement], srs_upstream_map: Dict[str, str]) -> None:
-    missing = sorted({
-        req.source_req_id
-        for req in requirements
-        if not _direct_upstream_id(req.source_req_id)
-        and req.source_req_id not in srs_upstream_map
-    })
-    if missing:
-        preview = ", ".join(missing[:20])
-        raise ValueError(
-            "Missing SRS upstream mapping for ARS Covers (source_req_id -> SRS-REQ-xxx): " + preview
-        )
-
-
-def _direct_upstream_id(source_req_id: str) -> bool:
-    """Allow supplementary-source requirements to remain upstream of ARS."""
-    return is_direct_upstream_source_id(source_req_id)
-
-
-def _upstream_id(source_req_id: str, srs_upstream_map: Dict[str, str]) -> str:
-    if _direct_upstream_id(source_req_id):
-        return source_req_id
-    return srs_upstream_map[source_req_id]
-
-
 def _read_block_inventory(path: Path) -> List[BlockInfo]:
     if not path.exists():
         return []
@@ -496,23 +461,6 @@ def _read_interface_rows(path: Path) -> List[Dict[str, str]]:
                 cleaned[k] = _csv_cell_text(v).strip()
             rows.append(cleaned)
         return rows
-
-
-def _connection_matrix_upstream_ids(
-    interaction_rows: List[Dict[str, str]],
-) -> Dict[str, str]:
-    """Map populated connection-matrix source IDs to authored SRS matrix IDs."""
-    out: Dict[str, str] = {}
-    matrix_counter = 1
-    for row in interaction_rows:
-        requirement_ids = (row.get("Requirement IDs") or "").strip()
-        if not requirement_ids or not row.get("From block") or not row.get("To block"):
-            continue
-        upstream_id = f"SRS-REQ-{matrix_counter:03d}"
-        for requirement_id in [item.strip() for item in requirement_ids.split(";") if item.strip()]:
-            out[requirement_id] = upstream_id
-        matrix_counter += 1
-    return out
 
 
 def _interface_types_by_owner(interface_rows: List[Dict[str, str]]) -> Dict[str, Dict[str, int]]:
@@ -1181,12 +1129,12 @@ def _write_ars_markdown(
     non_block_context_rows: List[Dict[str, str]],
     crosscheck_decision: str,
     missing_inputs: List[Path],
-    connection_matrix_upstream: Dict[str, str],
-    srs_upstream_map: Dict[str, str],
+    shared_descriptive_records: Optional[List[Dict[str, str]]] = None,
 ) -> None:
     output_path.parent.mkdir(parents=True, exist_ok=True)
     today = datetime.now().strftime("%Y-%m-%d")
     grouped: Dict[str, List[Requirement]] = defaultdict(list)
+    shared_sections = shared_document_descriptive_contributions(shared_descriptive_records or (), document="ARS")
     for req in requirements:
         grouped[req.domain].append(req)
 
@@ -1288,7 +1236,7 @@ def _write_ars_markdown(
     lines.append("#### Table 2. Reference documents")
     lines.append("| Doc name | Version | Author |")
     lines.append("|---|---|---|")
-    lines.append(f"| artifacts/stage3_srs/system_requirements_specification.md | {GENERATED_SPEC_VERSION} | SRS Gen Spec Agent |")
+    lines.append(f"| Frozen S2B snapshot | {snapshot_id} | Approved requirements and allocations |")
     lines.append(f"| artifacts/stage1_requirements/requirements_summary.csv | {GENERATED_SPEC_VERSION} | Requirements Extraction Agent |")
     lines.append(f"| artifacts/stage2_mirco_arc/micro_architecture_report.md | {GENERATED_SPEC_VERSION} | Micro-Architectural Analysis Agent |")
     lines.append(f"| artifacts/stage2_mirco_arc/requirement_to_block_traceability.csv | {GENERATED_SPEC_VERSION} | Micro-Architectural Analysis Agent |")
@@ -1299,8 +1247,8 @@ def _write_ars_markdown(
     lines.append("| Category | Naming rule / prefix | Scope | Notes / example |")
     lines.append("|---|---|---|---|")
     lines.append("| Analog authored requirement | ARS-REQ-xxx | Project-specific ARS atomic entries | Covers one upstream requirement per row |")
-    lines.append("| Source analog/system/cross-domain requirement | source_req_id | Stage 1 source requirement catalog | Linked to authored SRS upstream ID |")
-    lines.append("| ARS upstream reference in Covers | SRS-REQ-xxx | Authored SRS requirement catalog | Required for every ARS authored requirement |")
+    lines.append("| Source analog/system/cross-domain requirement | source_req_id | Frozen S2B snapshot | Approved source identity |")
+    lines.append("| ARS upstream reference in Covers | Approved source requirement ID | Frozen S2B snapshot | Required for every ARS authored requirement |")
     lines.append("")
 
     lines.append("### 0.4 Table of tables")
@@ -1335,9 +1283,12 @@ def _write_ars_markdown(
 
     lines.append("## 3. System context for analog behavior")
     lines.append("- System context is summarized to scope analog requirements and mixed-signal interfaces.")
+    lines.extend(shared_sections.get("3", ()))
     lines.append("")
     lines.append("### 3.1 Analog Main Functions")
     lines.append("")
+    for statement in shared_sections.get("3.1", ()):
+        lines.extend([statement, ""])
     analog_topics = DESCRIPTIVE_ANALOG_TOPIC_SPECS
     analog_summary = organize_descriptive_topics(analog_summary_records, analog_topics)
     if analog_summary:
@@ -1461,7 +1412,7 @@ def _write_ars_markdown(
             for req in sorted(dedicated_groups[group_name], key=lambda item: ars_id_map.get(item.source_req_id, item.source_req_id)):
                 lines.append(f"[{ars_id_map[req.source_req_id]}] Requirement:")
                 lines.extend(_source_body_lines(req))
-                lines.append(f"Covers: {srs_upstream_map.get(req.source_req_id, 'SRS-REQ-000')}")
+                lines.append(f"Covers: {req.source_req_id}")
                 lines.append("")
 
     for domain in ["ANA", "XDN"]:
@@ -1502,7 +1453,7 @@ def _write_ars_markdown(
             ):
                 lines.append(f"[{ars_id_map[req.source_req_id]}] Requirement:")
                 lines.append(req.statement)
-                lines.append(f"Covers: {_upstream_id(req.source_req_id, srs_upstream_map)}")
+                lines.append(f"Covers: {req.source_req_id}")
                 lines.append("")
 
     lines.append("## 7. Project-specific analog block sections")
@@ -1531,7 +1482,7 @@ def _write_ars_markdown(
             emitted_source_ids.add(req.source_req_id)
             lines.append(f"[{ars_id_map[req.source_req_id]}] Requirement:")
             lines.extend(_atomic_block_statement(block.name, req).splitlines())
-            lines.append(f"Covers: {_upstream_id(req.source_req_id, srs_upstream_map)}")
+            lines.append(f"Covers: {req.source_req_id}")
             lines.append("")
             lines.append("")
 
@@ -1555,7 +1506,7 @@ def _write_ars_markdown(
                     continue
                 lines.append(f"[{ars_id_map[source_req_id]}] Requirement:")
                 lines.extend(_source_body_lines(requirement))
-                lines.append(f"Covers: {_upstream_id(source_req_id, srs_upstream_map)}")
+                lines.append(f"Covers: {source_req_id}")
                 lines.append(f"Source paragraph: {row.get('Source Paragraph') or 'Unknown'}")
                 lines.append("")
 
@@ -1643,7 +1594,16 @@ def _write_ars_markdown(
     lines_rendered = _terminate_authored_requirement_blocks(lines_rendered)
     from spec_document_contract import apply_clean_document_presentation
     lines_rendered = apply_clean_document_presentation(lines_rendered, output_path, "ARS")
-    output_path.write_text("\n".join(item.replace("•", "-").replace("●", "-") for item in lines_rendered) + "\n", encoding="utf-8")
+    literal_lines = {line for statements in shared_sections.values() for statement in statements
+                     for line in statement.split("\n")}
+    lines_rendered = [
+        normalize_spec_list_markers(item, preserve=item in literal_lines) for item in lines_rendered
+    ]
+    lines_rendered = apply_shared_spec_markdown_formatting(lines_rendered, literal_lines=literal_lines)
+    output_path.write_text(
+        "\n".join(lines_rendered) + "\n",
+        encoding="utf-8",
+    )
 
 
 def _write_stage_report(
@@ -1745,7 +1705,8 @@ def _convert_markdown_to_docx(
     ]
     if reference_template_path is not None:
         cmd[6:6] = ["--reference-doc", str(reference_template_path)]
-    rc = subprocess.run(cmd, cwd=repo_root).returncode
+    cmd.extend(["--resource-path", str(markdown_path.parent)])
+    rc = run_background(cmd, cwd=repo_root).returncode
     if rc != 0:
         raise RuntimeError(f"ARS md->docx conversion failed with exit code {rc}")
     apply_docx_authored_requirement_formatting(output_docx_path, ("ARS",))
@@ -1770,7 +1731,6 @@ def main() -> int:
     parser.add_argument("--block-inventory", default="artifacts/stage2_mirco_arc/block_inventory.csv", help="Block inventory CSV")
     parser.add_argument("--interface-catalog", default="artifacts/stage2_mirco_arc/interface_catalog.csv", help="Interface catalog CSV")
     parser.add_argument("--architecture-crosscheck", default="artifacts/stage2_mirco_arc/architecture_crosscheck_report.md", help="Architecture crosscheck report markdown")
-    parser.add_argument("--srs-traceability", default="artifacts/stage3_srs/srs_traceability_matrix.csv", help="SRS traceability CSV (source_req_id -> srs_req_id)")
     parser.add_argument("--out-ars-md", default="artifacts/stage4_ars/analog_requirements_specification.md", help="Output ARS markdown path")
     parser.add_argument("--out-ars-docx", default="artifacts/stage4_ars/analog_requirements_specification.docx", help="Output ARS DOCX path")
     parser.add_argument("--out-traceability-csv", default="artifacts/stage4_ars/ars_traceability_matrix.csv", help="Output ARS traceability CSV path")
@@ -1790,7 +1750,7 @@ def main() -> int:
     _append_log(repo_root, script_name, "START")
 
     guard_cmd = [sys.executable, "scripts/guard_stage2_plus_spec_independence.py", "--quiet"]
-    guard_rc = subprocess.run(guard_cmd, cwd=repo_root).returncode
+    guard_rc = run_background(guard_cmd, cwd=repo_root).returncode
     if guard_rc != 0:
         print("ARS agent run: FAIL (Stage 2+ source-spec independence guard failed)")
         _append_log(repo_root, script_name, f"FAIL stage2_plus_guard_exit={guard_rc}")
@@ -1801,12 +1761,16 @@ def main() -> int:
     context = json.loads((repo_root / "config" / "project_context.json").read_text(encoding="utf-8"))
     requirement_input, selection = resolve_complete_authoritative_input(
         repo_root,
-        "5",
+        "4",
         project_id=str(context.get("project_name") or repo_root.name),
         snapshot_id=args.snapshot_id,
     )
     downstream_contract = resolve_downstream_contract(repo_root, requirement_input.snapshot_id)
-    coherence = validate_generation_inputs(repo_root, requirement_input.snapshot_id, upstream_stages=("SRS",))
+    from frozen_review import resolve_review_bundle
+    from snapshot_publication import publish_spec, validate_spec_publication
+
+    figure_payload = resolve_review_bundle(repo_root, requirement_input.snapshot_id)
+    coherence = validate_generation_inputs(repo_root, requirement_input.snapshot_id)
     if coherence["decision"] != "PASS":
         raise RuntimeError(f"Downstream snapshot coherence blocked ARS generation: {coherence['finding_count']} findings")
     _append_log(repo_root, script_name, f"AUTHORITATIVE_SNAPSHOT snapshot_id={selection['selected_snapshot_id']} mode={selection['selection_mode']} user={runtime_user_name()}")
@@ -1815,7 +1779,6 @@ def main() -> int:
     block_inventory_csv = (repo_root / args.block_inventory).resolve()
     interface_catalog_csv = (repo_root / args.interface_catalog).resolve()
     architecture_crosscheck_md = (repo_root / args.architecture_crosscheck).resolve()
-    srs_traceability_csv = (repo_root / args.srs_traceability).resolve()
 
     out_ars_md = (repo_root / args.out_ars_md).resolve()
     document_version = document_version_for_snapshot(out_ars_md, requirement_input.snapshot_id)
@@ -1884,12 +1847,9 @@ def main() -> int:
                 + ", ".join(missing_targets[:10])
             )
         req_to_block = _read_req_to_block(req_block_trace_csv)
-        srs_upstream_map = _read_srs_upstream_map(srs_traceability_csv)
         block_inventory = _read_block_inventory(block_inventory_csv)
         _require_block_functions(block_inventory)
         interface_rows = _read_interface_rows(interface_catalog_csv)
-        interaction_rows = _read_interface_rows((repo_root / "artifacts/stage2_mirco_arc/interaction_matrix.csv").resolve())
-        connection_matrix_upstream = _connection_matrix_upstream_ids(interaction_rows)
         crosscheck_decision = _extract_crosscheck_decision(architecture_crosscheck_md)
         non_block_context_rows = _read_non_block_context_rows(
             repo_root / "artifacts/stage2_mirco_arc/unmapped_requirement_routing.csv",
@@ -1923,10 +1883,6 @@ def main() -> int:
                     notes=r.notes,
                 )
             )
-
-            _require_srs_upstream_map(normalized_requirements, srs_upstream_map)
-
-        _require_srs_upstream_map(normalized_requirements, srs_upstream_map)
 
         allocation_by_source = {
             requirement.source_req_id: downstream_contract.allocation(requirement.source_req_id)
@@ -1978,6 +1934,9 @@ def main() -> int:
             profile="ars",
         )
         write_low_power_audit(out_ars_md.with_name("descriptive_low_power_audit.csv"), low_power_audit)
+        shared_records = list(downstream_contract.shared_descriptive_context(repo_root, document="ARS"))
+        # Validate only the ARS-selected inventory; valid-empty partitions stay valid-empty.
+        downstream_contract.synthesis_evidence(repo_root, document="ARS")
         _write_ars_markdown(
             out_ars_md,
             source_spec,
@@ -1996,16 +1955,24 @@ def main() -> int:
             non_block_context_rows,
             crosscheck_decision,
             missing_inputs,
-            connection_matrix_upstream,
-            srs_upstream_map,
+            shared_descriptive_records=shared_records,
         )
+        publish_spec(repo_root, requirement_input.snapshot_id, out_ars_md, "ARS", frozen_payload=figure_payload)
+        write_shared_descriptive_audit(out_ars_md, shared_records, document="ARS",
+                                      snapshot_id=requirement_input.snapshot_id)
         docx_generated = False
         if shutil.which("pandoc") is None:
             raise RuntimeError("pandoc is required for ARS DOCX generation but is not available on PATH")
         if docx_reference_template is not None and not docx_reference_template.exists():
             raise FileNotFoundError(f"Missing DOCX reference template: {docx_reference_template}")
         _convert_markdown_to_docx(out_ars_md, out_ars_docx, docx_reference_template, repo_root)
+        validate_spec_publication(repo_root, requirement_input.snapshot_id, out_ars_md, out_ars_docx, "ARS",
+                                  frozen_payload=figure_payload)
         docx_generated = True
+        shared_findings = validate_shared_descriptive_artifacts(
+            repo_root, out_ars_md, document="ARS", snapshot_id=requirement_input.snapshot_id)
+        if shared_findings:
+            raise RuntimeError("ARS shared descriptive crosscheck failed: " + "; ".join(shared_findings))
         status = _write_stage_report(
             out_stage_report,
             present_inputs,
@@ -2018,7 +1985,8 @@ def main() -> int:
         )
 
         ars_crosscheck_cmd = [sys.executable, "scripts/run_ars_crosscheck_agent.py"]
-        ars_crosscheck_rc = subprocess.run(ars_crosscheck_cmd, cwd=repo_root).returncode
+        ars_crosscheck_rc = run_background(ars_crosscheck_cmd, cwd=repo_root,
+                                        ).returncode
         if ars_crosscheck_rc != 0:
             raise RuntimeError(f"ARS crosscheck failed with exit code {ars_crosscheck_rc}")
     except Exception as exc:

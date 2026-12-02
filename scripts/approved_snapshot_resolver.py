@@ -129,8 +129,20 @@ def resolve_authoritative_input(
         raise ApprovedResolverError(str(exc)) from exc
 
 
+def validate_governed_source_review(record: dict) -> list[str]:
+    """Validate required review decisions without rechecking source provenance."""
+    identity = str(record.get("record_id") or "")
+    decision = record.get("review_decision", "pending")
+    findings = []
+    if decision not in {"pending", "approved", "rejected"}:
+        findings.append("governed_source_context_invalid_review_decision:" + identity)
+    if decision == "pending" and record.get("required_for_review") is True:
+        findings.append("governed_source_context_required_review_pending:" + identity)
+    return findings
+
+
 def validate_governed_source_context(profile: dict) -> list[str]:
-    """Validate content membership inside the existing architecture profile."""
+    """Validate snapshot-local identity, text integrity, and required decisions."""
     context = profile.get("governed_source_context")
     if context is None:
         return []
@@ -151,31 +163,7 @@ def validate_governed_source_context(profile: dict) -> list[str]:
             findings.append("governed_source_context_text_hash_mismatch:" + identity)
         if record.get("evidence_kind") != "descriptive":
             findings.append("governed_source_context_unsupported_content_kind:" + identity)
-        if record.get("review_decision") == "approved" and (
-            not record.get("source_file") or not (record.get("source_revision_id") or record.get("source_revision"))):
-            findings.append("governed_source_context_missing_source_revision:" + identity)
-        try:
-            spans = json.loads(record.get("source_spans_json") or "[]")
-            if not spans or any(not isinstance(span, dict) or not span.get("text_file")
-                                or not isinstance(span.get("page"), int) or span["page"] < 1
-                                or not isinstance(span.get("line"), int) or span["line"] < 1
-                                or not isinstance(span.get("artifact_sha256"), str)
-                                or len(span["artifact_sha256"]) != 64
-                                or any(character not in "0123456789abcdef" for character in span["artifact_sha256"])
-                                for span in spans):
-                findings.append("governed_source_context_invalid_source_spans:" + identity)
-        except (ValueError, TypeError):
-            findings.append("governed_source_context_invalid_source_spans:" + identity)
-        decision = record.get("review_decision", "pending")
-        if decision not in {"pending", "approved", "rejected"}:
-            findings.append("governed_source_context_invalid_review_decision:" + identity)
-        if decision == "approved":
-            if not record.get("mapped_block") or record["mapped_block"] not in profile.get("block_defs", {}):
-                findings.append("governed_source_context_unknown_owner:" + identity)
-            if record.get("domain") not in {"digital", "analog", "mixed_signal", "system"}:
-                findings.append("governed_source_context_invalid_domain:" + identity)
-            if not str(record.get("review_rationale") or "").strip():
-                findings.append("governed_source_context_missing_review_rationale:" + identity)
+        findings.extend(validate_governed_source_review(record))
     return findings
 
 
