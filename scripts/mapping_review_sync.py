@@ -697,7 +697,7 @@ def write_descriptive_review_sheet(workbook_path: Path, draft: dict) -> Path | N
             for name in [*LEVEL_CHOICES, *descriptive_block_choices(draft)]:
                 choices.append([name])
             choices.sheet_state = "hidden"
-        source_fields = {
+        source_fields = {"record_id"} | {
             field for record in records for field in record if field not in DESCRIPTIVE_REVIEW_FIELDS
         }
         completion_fields = {
@@ -757,8 +757,7 @@ def write_descriptive_review_sheet(workbook_path: Path, draft: dict) -> Path | N
                                         allow_blank=False, showDropDown=False)
             validation.showErrorMessage = True
             sheet.add_data_validation(validation)
-            if records:
-                validation.add(f"{get_column_letter(column)}2:{get_column_letter(column)}{len(records) + 1}")
+            validation.add(f"{get_column_letter(column)}2:{get_column_letter(column)}{max(2, len(records) + 1)}")
         apply_descriptive_review_color_rules(workbook)
         apply_other_local_review_color_rules(workbook)
         from review_audit_report import update_review_audit_report
@@ -870,7 +869,7 @@ def reviewed_descriptive_context(
             review_fields.add(CLASSIFICATION_FIELD)
         if not (set(headers) & set(DESCRIPTIVE_SCOPE_FIELDS)):
             review_fields -= set(DESCRIPTIVE_SCOPE_FIELDS)
-        expected_fields = review_fields | {
+        expected_fields = review_fields | {"record_id"} | {
             field for record in context["records"] for field in record
         }
         if len(headers) != len(set(headers)) or set(headers) != expected_fields:

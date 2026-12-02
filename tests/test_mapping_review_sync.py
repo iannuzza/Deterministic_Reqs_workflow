@@ -28,6 +28,17 @@ FIELDS = ["requirement_id", "approved_classification", "review_decision", "appro
 
 
 class MappingReviewSyncTests(unittest.TestCase):
+    def test_initial_workbook_round_trips_without_descriptive_records(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "mapping.xlsx"
+            workbook = Workbook()
+            workbook.save(path)
+            workbook.close()
+            draft = {"block_defs": {"Controller": {}},
+                     "governed_source_context": {"version": 1, "records": []}}
+            write_descriptive_review_sheet(path, draft)
+            self.assertEqual(reviewed_descriptive_context(path, draft, draft)["records"], [])
+
     def test_descriptive_source_gate_errors_are_readable_and_located(self):
         message = _descriptive_review_error(
             [
