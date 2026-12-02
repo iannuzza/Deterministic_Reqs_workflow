@@ -2,6 +2,7 @@
 /config/project_context.json
 /config/domain_vocabulary.json
 /config/stage2_mirco_arc_profile.json
+/config/ontology_role_taxonomy.json
 /artifacts/
 /data/
 /local_memory/

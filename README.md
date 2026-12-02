@@ -39,6 +39,14 @@ not been certified.
    file. Stage 1 updates the local seed; it is not an approved architecture
    or a snapshot. Describe real interfaces, interactions and functions during
    architecture review, before approval.
+   To link source requirements to architecture roles in Stage 0, define
+   the local `config/ontology_role_taxonomy.json` using the role names in
+   the source (for example, `{"role_groups":{"equipment":["Control Unit"]}}`).
+   These links are evidence for review, not approved mappings.
+   Before Stage 2A, review the source for a connection matrix and record
+   its edges in `artifacts/stage1_requirements/source_matrix_edges.csv`
+   with the columns `source_req_id,from_block,to_block`. Use a header-only
+   CSV only if the reviewed source has no connection matrix.
 7. Run `python scripts/workflow_cli.py init-db` to initialize the local
    canonical SQLite database (`data/canonical/canonical_store.sqlite`).
    In a fresh clone only the migration history is populated. Running the

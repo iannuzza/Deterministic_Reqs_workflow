@@ -1873,10 +1873,10 @@ def main() -> int:
     architecture_profile_draft = (repo_root / args.architecture_profile_draft).resolve()
     architecture_approval_request = (repo_root / args.architecture_approval_request).resolve()
     ontology_links = _configured_path(
-        repo_root, context, "ontology_links_path", "artifacts/ontology/ontology_requirement_links.csv"
+        repo_root, context, "ontology_links_path", "artifacts/stage0_ontology/ontology_requirement_links.csv"
     )
     semantic_issues = _configured_path(
-        repo_root, context, "semantic_issues_path", "artifacts/ontology/semantic_issues.md"
+        repo_root, context, "semantic_issues_path", "artifacts/stage0_ontology/semantic_issues.md"
     )
     profile_path = _configured_path(repo_root, context, "stage2_profile_path", "config/stage2_profile.json")
     prior_traceability_path = _configured_path(
