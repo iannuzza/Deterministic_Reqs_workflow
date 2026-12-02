@@ -13,6 +13,16 @@ import generate_stage1_requirements as stage1
 
 
 class Stage1ArchitectureFunctionalityTests(unittest.TestCase):
+    def test_complete_table_id_belongs_to_its_row_not_the_adjacent_header(self):
+        lines = ["Table 1: Setup settings", "Parameter Value Requirement ID", "Sample period 10 ms DEMO121"]
+        with patch.object(stage1, "TABLE_REQID_RE", re.compile(r"(?P<reqid>DEMO\d+)")):
+            header = stage1._extract_table_spec_candidates(lines, 1, 3, 2, lines[1], True, True)
+            row = stage1._extract_table_spec_candidates(lines, 2, 3, 3, lines[2], True, True)
+        self.assertEqual(header, [])
+        self.assertEqual([(item.source_req_id, item.statement) for item in row], [
+            ("DEMO121", "Sample period 10 ms"),
+        ])
+
     def test_tagged_recovery_is_local_and_requires_current_source_tag(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

@@ -25,7 +25,10 @@ not been certified.
    document (for example, `specs/primary.html`). If the source uses explicit
    requirement IDs, set `requirement_id_rules.source_req_id_patterns` and
    `requirement_id_rules.table_req_id_patterns` to lists of regexes matching
-   the IDs used in the text and tables.
+   the IDs used in the text and tables. Keep captions and figure legends
+   separate from unrelated table rows. If bracketed source IDs are used
+   without a `Requirement` label, set `requirement_id_rules.tag_requires_label`
+   to `false` for that source convention.
 6. Copy `config/stage2_mirco_arc_profile.example.json` to
    `config/stage2_mirco_arc_profile.json`. Replace the example block definitions
    and mapping terms with the project's initial taxonomy. Stage 1 updates this
@@ -39,11 +42,19 @@ not been certified.
 8. Prepare and validate the first requirements summary with
    `python scripts/workflow_cli.py run --stage 1`. It builds the OCR extracts
    and the RAG index from the new source documents, separately from the
-   canonical database. The Stage 0 ontology runner consumes that summary;
+   canonical database. Set `ocr_index_path` in the local project context
+   to `artifacts/stage1_requirements/ocr_extracts/index.csv` for Stage 0
+   caption-to-evidence checks. The Stage 0 ontology runner consumes that summary;
    on a fresh project, run `python scripts/workflow_cli.py run --stage 0`
    after the summary is validated. Run `python scripts/workflow_cli.py --help`
    for the other stages and validators, or open the local GUI with
    `python scripts/workflow_gui.py`.
+9. After reviewing the passing Stage 1 summary against the source, admit
+   the primary requirements with
+   `python scripts/ingest_primary_canonical.py --reviewer "<reviewer>"`.
+   This is an approval step, not part of `init-db`. Run Stage 2 after
+   canonical intake; downstream generation still requires the normal
+   architecture mapping review and approved snapshot.
    Keep source documents, generated indexes, approved snapshots and runtime
    configuration out of version control.
 

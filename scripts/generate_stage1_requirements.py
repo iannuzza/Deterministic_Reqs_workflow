@@ -2052,6 +2052,7 @@ def _extract_table_spec_candidates(
             stitched_req_id = _extract_table_reqid(stitched)
             if (
                 stitched_req_id
+                and stitched_req_id not in _extract_table_reqids(source_line)
                 and not _is_non_requirement_id_label(source_line, stitched_req_id)
                 and not _is_non_requirement_id_label(stitched, stitched_req_id)
             ):
