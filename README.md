@@ -34,8 +34,11 @@ not been certified.
    to `false` for that source convention.
 6. Copy `config/stage2_mirco_arc_profile.example.json` to
    `config/stage2_mirco_arc_profile.json`. Replace the example block definitions
-   and mapping terms with the project's initial taxonomy. Stage 1 updates this
-   local seed; it is not an approved architecture or a snapshot.
+   and mapping terms with the project's initial taxonomy, keeping the
+   `Unassigned` placeholder. The project context points Stage 2 at this same
+   file. Stage 1 updates the local seed; it is not an approved architecture
+   or a snapshot. Describe real interfaces, interactions and functions during
+   architecture review, before approval.
 7. Run `python scripts/workflow_cli.py init-db` to initialize the local
    canonical SQLite database (`data/canonical/canonical_store.sqlite`).
    In a fresh clone only the migration history is populated. Running the

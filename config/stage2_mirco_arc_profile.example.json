@@ -4,10 +4,14 @@
       "function": "Processes commands and reports equipment status.",
       "inputs": "Control commands",
       "outputs": "Equipment status"
-    }
+    },
+    "Unassigned": {}
   },
   "mapping_rules": {
     "Control Unit": ["control command", "equipment status"],
     "Unassigned": []
-  }
+  },
+  "interface_rows": [],
+  "interaction_rows": [],
+  "function_decomposition_rows": []
 }

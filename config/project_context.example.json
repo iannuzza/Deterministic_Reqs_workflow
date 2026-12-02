@@ -1,5 +1,6 @@
 {
   "project_name": "ExampleProject",
+  "stage2_profile_path": "config/stage2_mirco_arc_profile.json",
   "sysml_model_path": "artifacts/stage2_mirco_arc/sysml/ExampleProjectSystem.sysml",
   "rag_db_path": "artifacts/rag/rag_index.sqlite"
 }
