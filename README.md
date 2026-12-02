@@ -22,7 +22,10 @@ not been certified.
    must match this setting.
 5. Put the new project's source documents in the ignored `specs/` directory
    and set `source_spec_path` in `config/project_context.json` to the primary
-   document (for example, `specs/primary.html`). If the source uses explicit
+   document (for example, `specs/primary.pdf`). Use a PDF for the full
+   architecture workflow: Stage 2 verifies the immutable cached PDF source.
+   HTML input is supported for early extraction and validation but cannot
+   supply that cache. If the source uses explicit
    requirement IDs, set `requirement_id_rules.source_req_id_patterns` and
    `requirement_id_rules.table_req_id_patterns` to lists of regexes matching
    the IDs used in the text and tables. Keep captions and figure legends
